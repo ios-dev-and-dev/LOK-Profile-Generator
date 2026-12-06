@@ -1,0 +1,105 @@
+
+name: Apple Fastlane Session
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  apple-login:
+    runs-on: macos-15
+    timeout-minutes: 15
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      ISSUE_NUMBER: "1"
+
+    steps:
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Install Fastlane
+        run: gem install fastlane --no-document
+
+      - name: Login and receive Apple verification code
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "$APPLE_ID" ] || [ -z "$APPLE_PASSWORD" ]; then
+            echo "Missing Apple ID or password secrets."
+            exit 1
+          fi
+
+          export FASTLANE_USER="$APPLE_ID"
+          export FASTLANE_PASSWORD="$APPLE_PASSWORD"
+          export FASTLANE_ALLOW_PIPED_INPUT=1
+          export FASTLANE_DISABLE_COLORS=1
+
+          STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          echo "Waiting for Apple login and iPhone verification..."
+          echo "When Apple sends the code, comment exactly six digits on Issue #1."
+
+          set +e
+
+          fastlane spaceauth -u "$APPLE_ID" \
+            < <(
+              for attempt in $(seq 1 180); do
+                COMMENTS="$(gh api \
+                  "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100")"
+
+                CODE="$(printf '%s' "$COMMENTS" | jq -r \
+                  --arg actor "$GITHUB_ACTOR" \
+                  --arg started "$STARTED_AT" \
+                  '[.[] |
+                    select(.user.login == $actor) |
+                    select(.created_at >= $started) |
+                    select(.body | test("^\\s*[0-9]{6}\\s*$"))
+                  ] | last | .body? // empty | gsub("\\s"; "")')"
+
+                if [[ "$CODE" =~ ^[0-9]{6}$ ]]; then
+                  echo "Verification code received."
+                  printf '%s\n' "$CODE"
+                  exit 0
+                fi
+
+                sleep 2
+              done
+
+              echo "Timed out waiting for verification code." >&2
+              exit 1
+            ) > spaceauth-output.txt 2>&1
+
+          RESULT=$?
+          set -e
+
+          if [ "$RESULT" -ne 0 ]; then
+            echo "Fastlane login failed:"
+            tail -n 60 spaceauth-output.txt
+            exit "$RESULT"
+          fi
+
+          if ! grep -q "export FASTLANE_SESSION" spaceauth-output.txt; then
+            echo "Session export was not found."
+            tail -n 60 spaceauth-output.txt
+            exit 1
+          fi
+
+          echo "Fastlane session generated successfully."
+
+      - name: Save session output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastlane-session-output
+          path: spaceauth-output.txt
+          retention-days: 1
+          if-no-files-found: ignore
