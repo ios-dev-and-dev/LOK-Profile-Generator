@@ -1,0 +1,34 @@
+
+name: Strudel CLI Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  strudel-check:
+    name: Check Strudel on macOS
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Strudel
+        run: |
+          brew install octavore/tools/strudel
+
+      - name: Check Strudel version
+        run: |
+          strudel --version
+
+      - name: Check free provisioning instructions
+        run: |
+          strudel help ios-free-provisioning
+
+      - name: Check profile commands
+        run: |
+          strudel help profile
