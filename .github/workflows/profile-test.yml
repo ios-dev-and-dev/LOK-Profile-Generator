@@ -1,5 +1,5 @@
 
-name: Strudel CLI Check
+name: Strudel CLI Test
 
 on:
   workflow_dispatch:
@@ -8,27 +8,34 @@ permissions:
   contents: read
 
 jobs:
-  strudel-check:
-    name: Check Strudel on macOS
+  install-strudel:
+    name: Install and Verify Strudel
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Strudel
-        run: |
-          brew install octavore/tools/strudel
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Check Strudel version
-        run: |
-          strudel --version
+      - name: Add Cargo binaries to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Check free provisioning instructions
+      - name: Check Rust and Cargo
         run: |
-          strudel help ios-free-provisioning
+          rustc --version
+          cargo --version
+
+      - name: Install Strudel from crates.io
+        run: cargo install strudel-cli --locked
+
+      - name: Verify Strudel installation
+        run: strudel --version
+
+      - name: Check free Apple ID provisioning documentation
+        run: strudel help ios-free-provisioning
 
       - name: Check profile commands
-        run: |
-          strudel help profile
+        run: strudel help profile
