@@ -1,5 +1,5 @@
 
-name: Strudel Login Readiness Test
+name: Generate LOK Development Profiles
 
 on:
   workflow_dispatch:
@@ -8,37 +8,114 @@ permissions:
   contents: read
 
 jobs:
-  login-readiness:
-    name: Check Apple Login Readiness
+  generate-profiles:
+    name: Generate Two LOK Profiles
     runs-on: macos-15
     timeout-minutes: 30
 
+    env:
+      FASTLANE_USER: ${{ secrets.APPLE_ID }}
+      FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Add Cargo to PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Install Strudel
-        run: cargo install strudel-cli --locked
-
-      - name: Check Strudel login help
-        run: strudel login --help
-
-      - name: Check free provisioning guide
-        run: strudel help ios-free-provisioning
-
-      - name: Check interactive terminal availability
+      - name: Check required secrets
+        shell: bash
         run: |
-          if test -t 0; then
-            echo "INTERACTIVE_TERMINAL=yes"
-          else
-            echo "INTERACTIVE_TERMINAL=no"
+          set -euo pipefail
+
+          if [[ -z "${FASTLANE_USER:-}" ]]; then
+            echo "Missing APPLE_ID secret."
+            exit 1
           fi
 
-      - name: Check existing Apple login session
-        run: strudel status
+          if [[ -z "${FASTLANE_SESSION:-}" ]]; then
+            echo "Missing FASTLANE_SESSION secret."
+            exit 1
+          fi
+
+          echo "Required Apple login secrets are present."
+
+      - name: Install Fastlane
+        shell: bash
+        run: |
+          set -euo pipefail
+          gem install fastlane --no-document
+          fastlane --version
+
+      - name: Prepare output folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p profiles
+
+      - name: Generate LOK profile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          fastlane sigh \
+            --development \
+            --offline_profile \
+            --force \
+            --skip_install \
+            --skip_certificate_verification \
+            --app_identifier "app.pig365.LOK" \
+            --username "$FASTLANE_USER" \
+            --output_path "profiles" \
+            --filename "app.pig365.LOK.mobileprovision"
+
+      - name: Generate LOKAdmin profile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          fastlane sigh \
+            --development \
+            --offline_profile \
+            --force \
+            --skip_install \
+            --skip_certificate_verification \
+            --app_identifier "app.pig365.LOKadmin" \
+            --username "$FASTLANE_USER" \
+            --output_path "profiles" \
+            --filename "app.pig365.LOKadmin.mobileprovision"
+
+      - name: Verify generated profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for file in \
+            "profiles/app.pig365.LOK.mobileprovision" \
+            "profiles/app.pig365.LOKadmin.mobileprovision"
+          do
+            if [[ ! -s "$file" ]]; then
+              echo "Missing profile: $file"
+              exit 1
+            fi
+
+            security cms -D -i "$file" > /tmp/profile.plist
+
+            UUID=$(/usr/libexec/PlistBuddy \
+              -c "Print UUID" /tmp/profile.plist)
+
+            EXPIRY=$(/usr/libexec/PlistBuddy \
+              -c "Print ExpirationDate" /tmp/profile.plist)
+
+            echo "Verified: $(basename "$file")"
+            echo "UUID: $UUID"
+            echo "Expiration: $EXPIRY"
+          done
+
+          echo "Both profiles passed basic verification."
+
+      - name: Upload profile files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LOK-Development-Profiles
+          path: profiles/*.mobileprovision
+          if-no-files-found: warn
+          retention-days: 7
