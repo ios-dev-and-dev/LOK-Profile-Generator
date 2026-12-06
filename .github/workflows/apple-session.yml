@@ -14,27 +14,23 @@ jobs:
     timeout-minutes: 15
 
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.GH_PAT }}
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       ISSUE_NUMBER: "1"
 
     steps:
-      - name: Setup Ruby
-        uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "3.3"
-
       - name: Install Fastlane
-        run: gem install fastlane --no-document
+        run: |
+          gem install fastlane --no-document
 
-      - name: Login and receive Apple verification code
+      - name: Authenticate Apple ID and save session
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ -z "$APPLE_ID" ] || [ -z "$APPLE_PASSWORD" ]; then
-            echo "Missing Apple ID or password secrets."
+          if [[ -z "$APPLE_ID" || -z "$APPLE_PASSWORD" || -z "$GH_TOKEN" ]]; then
+            echo "Missing required secrets."
             exit 1
           fi
 
@@ -43,30 +39,41 @@ jobs:
           export FASTLANE_ALLOW_PIPED_INPUT=1
           export FASTLANE_DISABLE_COLORS=1
 
-          STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "Checking GitHub access..."
 
-          echo "Waiting for Apple login and iPhone verification..."
-          echo "When Apple sends the code, comment exactly six digits on Issue #1."
+          gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100" > baseline.json
+
+          BASELINE_IDS="$(jq -r '[.[].id] | join(",")' baseline.json)"
+
+          echo "Starting Apple login..."
+          echo "Waiting for a new verification-code comment on Issue #1."
 
           set +e
 
           fastlane spaceauth -u "$APPLE_ID" \
             < <(
               for attempt in $(seq 1 180); do
+
                 COMMENTS="$(gh api \
                   "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100")"
 
                 CODE="$(printf '%s' "$COMMENTS" | jq -r \
                   --arg actor "$GITHUB_ACTOR" \
-                  --arg started "$STARTED_AT" \
-                  '[.[] |
-                    select(.user.login == $actor) |
-                    select(.created_at >= $started) |
-                    select(.body | test("^\\s*[0-9]{6}\\s*$"))
-                  ] | last | .body? // empty | gsub("\\s"; "")')"
+                  --arg baseline "$BASELINE_IDS" '
+                  [
+                    .[]
+                    | select(.user.login == $actor)
+                    | select(
+                        (($baseline | split(",")) | index(.id | tostring)) == null
+                      )
+                    | select(.body | test("^\\s*[0-9]{6}\\s*$"))
+                  ]
+                  | last
+                  | .body? // empty
+                  | gsub("\\s"; "")
+                ')"
 
                 if [[ "$CODE" =~ ^[0-9]{6}$ ]]; then
-                  echo "Verification code received."
                   printf '%s\n' "$CODE"
                   exit 0
                 fi
@@ -81,25 +88,29 @@ jobs:
           RESULT=$?
           set -e
 
-          if [ "$RESULT" -ne 0 ]; then
-            echo "Fastlane login failed:"
-            tail -n 60 spaceauth-output.txt
+          if [[ "$RESULT" -ne 0 ]]; then
+            echo "Apple login failed or timed out."
             exit "$RESULT"
           fi
 
-          if ! grep -q "export FASTLANE_SESSION" spaceauth-output.txt; then
-            echo "Session export was not found."
-            tail -n 60 spaceauth-output.txt
+          SESSION_LINE="$(grep -E 'export FASTLANE_SESSION=' spaceauth-output.txt | tail -n 1 || true)"
+
+          if [[ -z "$SESSION_LINE" ]]; then
+            echo "Fastlane session output was not found."
             exit 1
           fi
 
-          echo "Fastlane session generated successfully."
+          eval "$SESSION_LINE"
 
-      - name: Save session output
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fastlane-session-output
-          path: spaceauth-output.txt
-          retention-days: 1
-          if-no-files-found: ignore
+          if [[ -z "${FASTLANE_SESSION:-}" ]]; then
+            echo "Session extraction failed."
+            exit 1
+          fi
+
+          echo "::add-mask::$FASTLANE_SESSION"
+
+          gh secret set FASTLANE_SESSION \
+            --body "$FASTLANE_SESSION" \
+            --repo "$GITHUB_REPOSITORY"
+
+          echo "FASTLANE_SESSION saved successfully."
