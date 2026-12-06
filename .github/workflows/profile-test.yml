@@ -1,5 +1,5 @@
 
-name: Strudel CLI Test
+name: Strudel Login Readiness Test
 
 on:
   workflow_dispatch:
@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 jobs:
-  install-strudel:
-    name: Install and Verify Strudel
+  login-readiness:
+    name: Check Apple Login Readiness
     runs-on: macos-15
     timeout-minutes: 30
 
@@ -20,22 +20,25 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Add Cargo binaries to PATH
+      - name: Add Cargo to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Check Rust and Cargo
-        run: |
-          rustc --version
-          cargo --version
-
-      - name: Install Strudel from crates.io
+      - name: Install Strudel
         run: cargo install strudel-cli --locked
 
-      - name: Verify Strudel installation
-        run: strudel --version
+      - name: Check Strudel login help
+        run: strudel login --help
 
-      - name: Check free Apple ID provisioning documentation
+      - name: Check free provisioning guide
         run: strudel help ios-free-provisioning
 
-      - name: Check profile commands
-        run: strudel help profile
+      - name: Check interactive terminal availability
+        run: |
+          if test -t 0; then
+            echo "INTERACTIVE_TERMINAL=yes"
+          else
+            echo "INTERACTIVE_TERMINAL=no"
+          fi
+
+      - name: Check existing Apple login session
+        run: strudel status
