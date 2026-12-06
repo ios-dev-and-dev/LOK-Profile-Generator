@@ -1,0 +1,92 @@
+
+name: Xcode Environment Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check LOK Xcode Project
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout LOK project
+        uses: actions/checkout@v4
+        with:
+          repository: ios-dev-and-dev/LOK
+          path: LOK
+
+      - name: Check Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== macOS ==="
+          sw_vers
+
+          echo "=== Xcode ==="
+          xcodebuild -version
+
+          echo "=== Developer Directory ==="
+          xcode-select -p
+
+      - name: Check project files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd LOK
+
+          echo "=== Project files ==="
+          find . -maxdepth 2 \
+            \( -name "*.xcodeproj" \
+            -o -name "*.xcworkspace" \
+            -o -name "project.yml" \) \
+            -print
+
+          echo "=== XcodeGen ==="
+          if command -v xcodegen >/dev/null 2>&1; then
+            xcodegen --version
+          else
+            echo "XcodeGen not installed."
+          fi
+
+      - name: Generate Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd LOK
+
+          if [[ ! -f project.yml ]]; then
+            echo "project.yml not found."
+            exit 1
+          fi
+
+          brew install xcodegen
+          xcodegen generate
+
+          echo "=== Generated projects ==="
+          find . -maxdepth 2 -name "*.xcodeproj" -print
+
+      - name: Check schemes and bundle identifiers
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd LOK
+
+          echo "=== Schemes ==="
+          xcodebuild -list -project LOK.xcodeproj
+
+          echo "=== LOK Bundle ID ==="
+          grep -n "PRODUCT_BUNDLE_IDENTIFIER" project.yml
+
+          echo "=== Targets ==="
+          grep -nE '^  (LOK|LOKAdmin):' project.yml
+
+          echo "Xcode environment check completed."
