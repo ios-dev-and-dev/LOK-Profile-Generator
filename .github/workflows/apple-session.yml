@@ -21,16 +21,15 @@ jobs:
 
     steps:
       - name: Install Fastlane
-        run: |
-          gem install fastlane --no-document
+        run: gem install fastlane --no-document
 
-      - name: Authenticate Apple ID and save session
+      - name: Apple login and save session
         shell: bash
         run: |
           set -euo pipefail
 
           if [[ -z "$APPLE_ID" || -z "$APPLE_PASSWORD" || -z "$GH_TOKEN" ]]; then
-            echo "Missing required secrets."
+            echo "Missing required GitHub Secrets."
             exit 1
           fi
 
@@ -39,14 +38,14 @@ jobs:
           export FASTLANE_ALLOW_PIPED_INPUT=1
           export FASTLANE_DISABLE_COLORS=1
 
-          echo "Checking GitHub access..."
+          echo "Checking GitHub API access..."
 
           gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100" > baseline.json
 
-          BASELINE_IDS="$(jq -r '[.[].id] | join(",")' baseline.json)"
+          BASELINE_IDS="$(jq -r '[.[].id | tostring] | join(",")' baseline.json)"
 
-          echo "Starting Apple login..."
-          echo "Waiting for a new verification-code comment on Issue #1."
+          echo "Starting Fastlane Apple login."
+          echo "Waiting for a new six-digit verification comment on Issue #1."
 
           set +e
 
@@ -64,7 +63,8 @@ jobs:
                     .[]
                     | select(.user.login == $actor)
                     | select(
-                        (($baseline | split(",")) | index(.id | tostring)) == null
+                        (.id | tostring) as $id
+                        | (($baseline | split(",")) | index($id)) == null
                       )
                     | select(.body | test("^\\s*[0-9]{6}\\s*$"))
                   ]
@@ -89,21 +89,22 @@ jobs:
           set -e
 
           if [[ "$RESULT" -ne 0 ]]; then
-            echo "Apple login failed or timed out."
+            echo "Fastlane Apple login failed or timed out."
             exit "$RESULT"
           fi
 
           SESSION_LINE="$(grep -E 'export FASTLANE_SESSION=' spaceauth-output.txt | tail -n 1 || true)"
 
           if [[ -z "$SESSION_LINE" ]]; then
-            echo "Fastlane session output was not found."
+            echo "Fastlane session was not found."
+            echo "Check the Fastlane login output privately."
             exit 1
           fi
 
           eval "$SESSION_LINE"
 
           if [[ -z "${FASTLANE_SESSION:-}" ]]; then
-            echo "Session extraction failed."
+            echo "Could not extract FASTLANE_SESSION."
             exit 1
           fi
 
