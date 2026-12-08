@@ -1,18 +1,13 @@
-
 name: Generate LOK Development Profiles
-
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   generate-profiles:
     name: Generate LOK and LOKAdmin Profiles
     runs-on: macos-15
     timeout-minutes: 30
-
     env:
       FASTLANE_USER: ${{ secrets.APPLE_ID }}
       FASTLANE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -21,36 +16,29 @@ jobs:
       FASTLANE_HIDE_CHANGELOG: "1"
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
-
     steps:
       - name: Check required secrets
         shell: bash
         run: |
           set -euo pipefail
-
-          for name in APPLE_ID APPLE_PASSWORD FASTLANE_SESSION; do
+          for name in FASTLANE_USER FASTLANE_PASSWORD FASTLANE_SESSION; do
             if [[ -z "${!name:-}" ]]; then
-              echo "::error::Missing secret: $name"
+              echo "::error::Missing required value: $name"
               exit 1
             fi
           done
-
           echo "Required Apple secrets are present."
-
       - name: Install Fastlane
         run: |
           set -euo pipefail
           gem install fastlane --no-document
           fastlane --version
-
       - name: Prepare output directory
         run: mkdir -p profiles
-
       - name: Generate LOK Development Profile
         shell: bash
         run: |
           set -euo pipefail
-
           fastlane sigh \
             --development \
             --force \
@@ -59,12 +47,10 @@ jobs:
             --username "$FASTLANE_USER" \
             --output_path "profiles" \
             --filename "app.pig365.LOK.mobileprovision"
-
       - name: Generate LOKAdmin Development Profile
         shell: bash
         run: |
           set -euo pipefail
-
           fastlane sigh \
             --development \
             --force \
@@ -73,28 +59,22 @@ jobs:
             --username "$FASTLANE_USER" \
             --output_path "profiles" \
             --filename "app.pig365.LOKadmin.mobileprovision"
-
       - name: Verify profiles
         shell: bash
         run: |
           set -euo pipefail
-
           for file in \
             profiles/app.pig365.LOK.mobileprovision \
             profiles/app.pig365.LOKadmin.mobileprovision
           do
             test -s "$file"
             security cms -D -i "$file" > /tmp/profile.plist
-
             echo "Verified: $(basename "$file")"
-
             /usr/libexec/PlistBuddy \
               -c "Print UUID" /tmp/profile.plist
-
             /usr/libexec/PlistBuddy \
               -c "Print ExpirationDate" /tmp/profile.plist
           done
-
       - name: Upload Development Profiles
         uses: actions/upload-artifact@v4
         with:
