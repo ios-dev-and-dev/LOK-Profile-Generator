@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   generate-profiles:
-    name: Generate Two LOK Profiles
+    name: Generate LOK and LOKAdmin Profiles
     runs-on: macos-15
     timeout-minutes: 30
 
@@ -19,7 +19,6 @@ jobs:
       FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
       FASTLANE_SKIP_UPDATE_CHECK: "1"
       FASTLANE_HIDE_CHANGELOG: "1"
-      SPACESHIP_ONLY_ALLOW_INTERACTIVE_2FA: "true"
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
 
@@ -29,69 +28,53 @@ jobs:
         run: |
           set -euo pipefail
 
-          [[ -n "$FASTLANE_USER" ]] || {
-            echo "Missing APPLE_ID."
-            exit 1
-          }
+          for name in APPLE_ID APPLE_PASSWORD FASTLANE_SESSION; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing secret: $name"
+              exit 1
+            fi
+          done
 
-          [[ -n "$FASTLANE_PASSWORD" ]] || {
-            echo "Missing APPLE_PASSWORD."
-            exit 1
-          }
-
-          [[ -n "$FASTLANE_SESSION" ]] || {
-            echo "Missing FASTLANE_SESSION."
-            exit 1
-          }
-
-          echo "All required secrets are present."
+          echo "Required Apple secrets are present."
 
       - name: Install Fastlane
-        shell: bash
         run: |
           set -euo pipefail
           gem install fastlane --no-document
           fastlane --version
 
-      - name: Prepare output
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p profiles
+      - name: Prepare output directory
+        run: mkdir -p profiles
 
-      - name: Generate LOK profile
+      - name: Generate LOK Development Profile
         shell: bash
         run: |
           set -euo pipefail
 
           fastlane sigh \
             --development \
-            --offline_profile \
             --force \
             --skip_install \
-            --skip_certificate_verification \
             --app_identifier "app.pig365.LOK" \
             --username "$FASTLANE_USER" \
             --output_path "profiles" \
             --filename "app.pig365.LOK.mobileprovision"
 
-      - name: Generate LOKAdmin profile
+      - name: Generate LOKAdmin Development Profile
         shell: bash
         run: |
           set -euo pipefail
 
           fastlane sigh \
             --development \
-            --offline_profile \
             --force \
             --skip_install \
-            --skip_certificate_verification \
             --app_identifier "app.pig365.LOKadmin" \
             --username "$FASTLANE_USER" \
             --output_path "profiles" \
             --filename "app.pig365.LOKadmin.mobileprovision"
 
-      - name: Verify both profiles
+      - name: Verify profiles
         shell: bash
         run: |
           set -euo pipefail
@@ -101,24 +84,18 @@ jobs:
             profiles/app.pig365.LOKadmin.mobileprovision
           do
             test -s "$file"
-
             security cms -D -i "$file" > /tmp/profile.plist
 
-            UUID=$(/usr/libexec/PlistBuddy \
-              -c "Print UUID" /tmp/profile.plist)
-
-            EXPIRY=$(/usr/libexec/PlistBuddy \
-              -c "Print ExpirationDate" /tmp/profile.plist)
-
             echo "Verified: $(basename "$file")"
-            echo "UUID: $UUID"
-            echo "Expiration: $EXPIRY"
+
+            /usr/libexec/PlistBuddy \
+              -c "Print UUID" /tmp/profile.plist
+
+            /usr/libexec/PlistBuddy \
+              -c "Print ExpirationDate" /tmp/profile.plist
           done
 
-          echo "Both profiles verified."
-
-      - name: Upload profiles
-        if: success()
+      - name: Upload Development Profiles
         uses: actions/upload-artifact@v4
         with:
           name: LOK-Development-Profiles
