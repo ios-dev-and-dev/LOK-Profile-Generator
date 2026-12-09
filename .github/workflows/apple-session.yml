@@ -1,142 +1,160 @@
-
 name: Apple Fastlane Session
-
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
   issues: read
-
 jobs:
   apple-login:
     runs-on: macos-15
     timeout-minutes: 15
-
     env:
       GH_TOKEN: ${{ secrets.GH_PAT }}
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       ISSUE_NUMBER: "1"
-
     steps:
-      - name: Install Fastlane
+      - name: Install Fastlane and Expect
         shell: bash
         run: |
           set -euo pipefail
           gem install fastlane --no-document
-
+          brew install expect
+          fastlane --version
       - name: Apple login and save session
         shell: bash
         run: |
           set -euo pipefail
-
           if [[ -z "$APPLE_ID" || -z "$APPLE_PASSWORD" || -z "$GH_TOKEN" ]]; then
-            echo "Missing required GitHub Secrets."
+            echo "::error::Missing required GitHub Secrets."
             exit 1
           fi
-
           export FASTLANE_USER="$APPLE_ID"
           export FASTLANE_PASSWORD="$APPLE_PASSWORD"
           export FASTLANE_ALLOW_PIPED_INPUT=1
           export FASTLANE_DISABLE_COLORS=1
           export LANG=en_US.UTF-8
           export LC_ALL=en_US.UTF-8
-
           unset FASTLANE_SESSION || true
-
           echo "Checking GitHub Issue access..."
-
           gh api \
             "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100" \
             > "$RUNNER_TEMP/baseline-comments.json"
-
+          export BASELINE_IDS
           BASELINE_IDS="$(jq -r '[.[].id | tostring] | join(",")' "$RUNNER_TEMP/baseline-comments.json")"
-
-          echo "Starting Apple authentication."
-          echo "Waiting for a NEW six-digit comment from the workflow-triggering account on Issue #1."
-
-          LOG_FILE="$RUNNER_TEMP/fastlane-spaceauth.log"
-
+          export LOG_FILE="$RUNNER_TEMP/fastlane-spaceauth.log"
+          export CODE_FILE="$RUNNER_TEMP/fastlane-2fa-code.txt"
+          export POLLER_FILE="$RUNNER_TEMP/poll-issue-code.sh"
+          rm -f "$LOG_FILE" "$CODE_FILE"
+          cat > "$POLLER_FILE" <<'POLLER'
+          #!/bin/bash
+          set -euo pipefail
+          for attempt in $(seq 1 180); do
+            COMMENTS="$(gh api \
+              "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100")"
+            CODE="$(printf '%s' "$COMMENTS" | jq -r \
+              --arg actor "$GITHUB_ACTOR" \
+              --arg baseline "$BASELINE_IDS" '
+              [
+                .[]
+                | select(.user.login == $actor)
+                | select(
+                    (.id | tostring) as $id
+                    | (($baseline | split(",")) | index($id)) == null
+                  )
+                | select(.body | test("^\\s*[0-9]{6}\\s*$"))
+              ]
+              | last
+              | .body? // empty
+              | gsub("\\s"; "")
+            ')"
+            if [[ "$CODE" =~ ^[0-9]{6}$ ]]; then
+              printf '%s\n' "$CODE" > "$CODE_FILE"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+          POLLER
+          chmod +x "$POLLER_FILE"
+          echo "Starting Fastlane Apple authentication."
+          echo "Waiting for Fastlane's own verification prompt."
           set +e
-
-          fastlane spaceauth -u "$APPLE_ID" \
-            < <(
-              for attempt in $(seq 1 180); do
-                COMMENTS="$(gh api \
-                  "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100")" || exit 1
-
-                CODE="$(printf '%s' "$COMMENTS" | jq -r \
-                  --arg actor "$GITHUB_ACTOR" \
-                  --arg baseline "$BASELINE_IDS" '
-                  [
-                    .[]
-                    | select(.user.login == $actor)
-                    | select(
-                        (.id | tostring) as $id
-                        | (($baseline | split(",")) | index($id)) == null
-                      )
-                    | select(.body | test("^\\s*[0-9]{6}\\s*$"))
-                  ]
-                  | last
-                  | .body? // empty
-                  | gsub("\\s"; "")
-                ')"
-
-                if [[ "$CODE" =~ ^[0-9]{6}$ ]]; then
-                  printf '%s\n' "$CODE"
-                  exit 0
-                fi
-
-                sleep 2
-              done
-
-              exit 1
-            ) > "$LOG_FILE" 2>&1
-
+          expect <<'EXPECT_SCRIPT'
+          log_user 0
+          log_file -noappend $env(LOG_FILE)
+          set timeout 420
+          spawn fastlane spaceauth -u $env(APPLE_ID)
+          expect {
+            -re {(?i)(verification code|6.?digit code|two.factor authentication|enter.*code|code:)} {
+              send_user "Fastlane requested verification. Checking Issue #1 now.\n"
+              exec /bin/bash $env(POLLER_FILE) > /dev/null 2>&1 &
+              set code ""
+              for {set i 0} {$i < 360} {incr i} {
+                if {[file exists $env(CODE_FILE)]} {
+                  set f [open $env(CODE_FILE) r]
+                  set code [string trim [read $f]]
+                  close $f
+                  if {[regexp {^[0-9]{6}$} $code]} {
+                    break
+                  }
+                }
+                after 1000
+              }
+              if {![regexp {^[0-9]{6}$} $code]} {
+                send_user "Timed out waiting for a new code on Issue #1.\n"
+                exit 2
+              }
+              send_user "Verification code received. Sending it to Fastlane.\n"
+              send -- "$code\r"
+              expect {
+                eof {}
+                timeout {
+                  send_user "Fastlane did not finish before timeout.\n"
+                  exit 3
+                }
+              }
+            }
+            eof {
+              send_user "Fastlane ended without a verification prompt.\n"
+            }
+            timeout {
+              send_user "Timed out waiting for Fastlane's verification prompt.\n"
+              exit 4
+            }
+          }
+          catch wait result
+          set exit_code [lindex $result 3]
+          exit $exit_code
+          EXPECT_SCRIPT
           RESULT=$?
           set -e
-
           if [[ "$RESULT" -ne 0 ]]; then
-            echo "Fastlane login failed."
-
+            echo "Fastlane authentication did not complete."
             if grep -Eiq 'invalid.*(password|credential)|incorrect.*password|authentication.*failed' "$LOG_FILE"; then
               echo "Diagnosis: Apple rejected the login credentials or authentication."
-            elif grep -Eiq 'not a tty|no tty|stdin|standard input|interactive.*(input|prompt)' "$LOG_FILE"; then
-              echo "Diagnosis: Fastlane could not read the verification input from the workflow."
             elif grep -Eiq 'verification.*(failed|code)|code.*(invalid|expired)|try again later' "$LOG_FILE"; then
               echo "Diagnosis: Apple verification was rejected or could not be completed."
             elif grep -Eiq 'rate limit|too many requests|temporarily unavailable' "$LOG_FILE"; then
-              echo "Diagnosis: Apple temporarily limited or unavailable."
-            elif grep -Eiq 'two-factor authentication|6 digits code|verification code' "$LOG_FILE"; then
-              echo "Diagnosis: Fastlane reached the verification stage but did not finish authentication."
+              echo "Diagnosis: Possible Apple rate limit or temporary service issue."
             else
-              echo "Diagnosis: Fastlane stopped before creating a session. Detailed output was withheld to protect credentials."
+              echo "Diagnosis: Fastlane stopped before creating a session."
             fi
-
             echo "No session was saved."
             exit "$RESULT"
           fi
-
           SESSION_LINE="$(grep -E '^export FASTLANE_SESSION=' "$LOG_FILE" | tail -n 1 || true)"
-
           if [[ -z "$SESSION_LINE" ]]; then
-            echo "Fastlane completed but did not produce a FASTLANE_SESSION value."
-            echo "No session was saved."
+            echo "::error::Fastlane did not produce a FASTLANE_SESSION value."
             exit 1
           fi
-
           eval "$SESSION_LINE"
-
           if [[ -z "${FASTLANE_SESSION:-}" ]]; then
-            echo "Could not read the generated session."
+            echo "::error::Could not read the generated session."
             exit 1
           fi
-
           echo "::add-mask::$FASTLANE_SESSION"
-
           gh secret set FASTLANE_SESSION \
             --body "$FASTLANE_SESSION" \
             --repo "$GITHUB_REPOSITORY"
-
           echo "FASTLANE_SESSION saved successfully."
