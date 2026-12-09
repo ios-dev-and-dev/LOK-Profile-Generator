@@ -1,5 +1,160 @@
-          # Extract the session from Fastlane output without printing it.
-          export SESSION_FILE="$RUNNER_TEMP/fastlane-session.txt"
+name: Apple Fastlane Session
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: read
+jobs:
+  apple-login:
+    name: Apple Login and Save Session
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GH_PAT }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      FASTLANE_USER: ${{ secrets.APPLE_ID }}
+      FASTLANE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      ISSUE_NUMBER: "1"
+    steps:
+      - name: Check required secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in GH_TOKEN APPLE_ID APPLE_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing required secret: $name"
+              exit 1
+            fi
+          done
+          echo "Required secrets are present."
+      - name: Install Fastlane and Expect
+        shell: bash
+        run: |
+          set -euo pipefail
+          gem install fastlane --no-document
+          brew install expect
+          fastlane --version
+          expect -v
+      - name: Authenticate with Apple and save session
+        shell: bash
+        run: |
+          set -euo pipefail
+          API="repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100"
+          BASELINE_FILE="$RUNNER_TEMP/baseline-comments.txt"
+          CODE_FILE="$RUNNER_TEMP/apple-verification-code.txt"
+          PROMPT_FILE="$RUNNER_TEMP/apple-prompt-ready"
+          LOG_FILE="$RUNNER_TEMP/fastlane-spaceauth.log"
+          SESSION_FILE="$RUNNER_TEMP/fastlane-session.txt"
+          export BASELINE_FILE CODE_FILE PROMPT_FILE LOG_FILE SESSION_FILE
+          rm -f \
+            "$CODE_FILE" \
+            "$PROMPT_FILE" \
+            "$LOG_FILE" \
+            "$SESSION_FILE"
+          echo "Checking access to Issue #$ISSUE_NUMBER."
+          gh api "$API" --jq '.[].id' > "$BASELINE_FILE"
+          echo "Starting Fastlane Apple authentication."
+          echo "Waiting for Fastlane's own verification prompt."
+          # Start a background process that waits for Fastlane's prompt.
+          (
+            for i in $(seq 1 420); do
+              if [[ -f "$PROMPT_FILE" ]]; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ ! -f "$PROMPT_FILE" ]]; then
+              exit 1
+            fi
+            echo "Fastlane requested verification. Checking Issue #$ISSUE_NUMBER."
+            for i in $(seq 1 180); do
+              COMMENTS="$(gh api "$API" 2>/dev/null || true)"
+              if [[ -n "$COMMENTS" ]]; then
+                while IFS=$'\t' read -r comment_id comment_body; do
+                  [[ -z "$comment_id" ]] && continue
+                  if ! grep -Fxq "$comment_id" "$BASELINE_FILE"; then
+                    printf '%s' "$comment_body" > "$CODE_FILE"
+                    exit 0
+                  fi
+                done < <(
+                  printf '%s' "$COMMENTS" |
+                    jq -r --arg actor "$GITHUB_ACTOR" '
+                      .[]
+                      | select(.user.login == $actor)
+                      | select((.body // "") | test("^[0-9]{6}$"))
+                      | [.id, .body]
+                      | @tsv
+                    '
+                )
+              fi
+              sleep 2
+            done
+            exit 1
+          ) &
+          POLLER_PID=$!
+          cleanup() {
+            kill "$POLLER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          # Run Fastlane in a pseudo-terminal so its verification prompt
+          # can be detected and answered.
+          expect <<'EXPECT'
+          set timeout 600
+          log_user 0
+          log_file -noappend $env(LOG_FILE)
+          spawn -noecho fastlane spaceauth -u $env(APPLE_ID)
+          expect {
+            -re {(?i)(verification code|6.?digit code|enter.*code|code:)} {
+              close [open $env(PROMPT_FILE) w]
+              for {set i 0} {$i < 360} {incr i} {
+                if {[file exists $env(CODE_FILE)]} {
+                  break
+                }
+                after 1000
+              }
+              if {![file exists $env(CODE_FILE)]} {
+                puts stderr "Timed out waiting for a new verification comment."
+                exit 1
+              }
+              set f [open $env(CODE_FILE) r]
+              set code [read $f]
+              close $f
+              if {![regexp {^[0-9]{6}$} $code]} {
+                puts stderr "Verification comment was not a six-digit code."
+                exit 1
+              }
+              send -- "$code\r"
+              unset code
+              expect {
+                eof {}
+                timeout {
+                  puts stderr "Timed out waiting for Fastlane to finish."
+                  exit 1
+                }
+              }
+            }
+            eof {
+              puts stderr "Fastlane exited before requesting verification."
+              exit 1
+            }
+            timeout {
+              puts stderr "Fastlane verification prompt was not detected."
+              exit 1
+            }
+          }
+          set result [wait]
+          if {[lindex $result 3] != 0} {
+            puts stderr "Fastlane authentication process failed."
+            exit 1
+          }
+          EXPECT
+          echo "Fastlane process finished."
+          # Extract the session from the private log file.
           ruby <<'RUBY'
           log = File.read(ENV.fetch("LOG_FILE"))
           matches = log.scan(
@@ -25,3 +180,4 @@
             --body "$FASTLANE_SESSION" \
             --repo "$GITHUB_REPOSITORY"
           echo "FASTLANE_SESSION saved successfully."
+          echo "Apple session workflow completed."
