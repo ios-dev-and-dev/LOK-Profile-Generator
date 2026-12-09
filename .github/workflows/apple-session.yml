@@ -17,6 +17,7 @@ jobs:
       FASTLANE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       FASTLANE_SKIP_UPDATE_CHECK: "1"
       FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_DISABLE_COLORS: "1"
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
       ISSUE_NUMBER: "1"
@@ -59,19 +60,16 @@ jobs:
           echo "Checking access to Issue #$ISSUE_NUMBER."
           gh api "$API" --jq '.[].id' > "$BASELINE_FILE"
           echo "Starting Fastlane Apple authentication."
-          echo "Waiting for Fastlane's own verification prompt."
-          # Start a background process that waits for Fastlane's prompt.
+          echo "Waiting for Fastlane verification prompt."
           (
             for i in $(seq 1 420); do
-              if [[ -f "$PROMPT_FILE" ]]; then
-                break
-              fi
+              [[ -f "$PROMPT_FILE" ]] && break
               sleep 1
             done
             if [[ ! -f "$PROMPT_FILE" ]]; then
               exit 1
             fi
-            echo "Fastlane requested verification. Checking Issue #$ISSUE_NUMBER."
+            echo "Fastlane requested verification."
             for i in $(seq 1 180); do
               COMMENTS="$(gh api "$API" 2>/dev/null || true)"
               if [[ -n "$COMMENTS" ]]; then
@@ -101,8 +99,6 @@ jobs:
             kill "$POLLER_PID" 2>/dev/null || true
           }
           trap cleanup EXIT
-          # Run Fastlane in a pseudo-terminal so its verification prompt
-          # can be detected and answered.
           expect <<'EXPECT'
           set timeout 600
           log_user 0
@@ -118,14 +114,14 @@ jobs:
                 after 1000
               }
               if {![file exists $env(CODE_FILE)]} {
-                puts stderr "Timed out waiting for a new verification comment."
+                puts stderr "Timed out waiting for verification comment."
                 exit 1
               }
               set f [open $env(CODE_FILE) r]
               set code [read $f]
               close $f
               if {![regexp {^[0-9]{6}$} $code]} {
-                puts stderr "Verification comment was not a six-digit code."
+                puts stderr "Invalid verification code format."
                 exit 1
               }
               send -- "$code\r"
@@ -133,46 +129,50 @@ jobs:
               expect {
                 eof {}
                 timeout {
-                  puts stderr "Timed out waiting for Fastlane to finish."
+                  puts stderr "Timed out waiting for Fastlane."
                   exit 1
                 }
               }
             }
             eof {
-              puts stderr "Fastlane exited before requesting verification."
+              puts stderr "Fastlane exited before verification."
               exit 1
             }
             timeout {
-              puts stderr "Fastlane verification prompt was not detected."
+              puts stderr "Fastlane verification prompt not detected."
               exit 1
             }
           }
           set result [wait]
           if {[lindex $result 3] != 0} {
-            puts stderr "Fastlane authentication process failed."
+            puts stderr "Fastlane authentication failed."
             exit 1
           }
           EXPECT
           echo "Fastlane process finished."
-          # Extract the session from the private log file.
+          # Remove terminal escape codes and extract the export line.
           ruby <<'RUBY'
           log = File.read(ENV.fetch("LOG_FILE"))
-          matches = log.scan(
-            /(?:export\s+)?FASTLANE_SESSION\s*=\s*(['"])(.*?)\1/m
-          )
-          value = matches.last&.[](1)
-          unless value && !value.empty?
-            match = log.match(
-              /(?:export\s+)?FASTLANE_SESSION\s*=\s*([^\s'"]+)/
-            )
-            value = match && match[1]
+          log.gsub!(/\e\[[0-9;]*[[:alpha:]]/, "")
+          lines = log.lines
+          export_line = lines.reverse.find do |line|
+            line.include?("export FASTLANE_SESSION=")
           end
-          abort "FASTLANE_SESSION assignment was not found." unless value && !value.empty?
-          File.write(ENV.fetch("SESSION_FILE"), value)
+          abort "Fastlane export line was not found." unless export_line
+          match = export_line.match(
+            /export FASTLANE_SESSION='(.*)'/
+          )
+          match ||= export_line.match(
+            /export FASTLANE_SESSION="(.*)"/
+          )
+          abort "Session value could not be extracted." unless match
+          session = match[1].strip
+          abort "Session value is empty." if session.empty?
+          File.write(ENV.fetch("SESSION_FILE"), session)
           RUBY
           FASTLANE_SESSION="$(cat "$SESSION_FILE")"
           if [[ -z "$FASTLANE_SESSION" ]]; then
-            echo "::error::Extracted session is empty."
+            echo "::error::Session is empty."
             exit 1
           fi
           echo "::add-mask::$FASTLANE_SESSION"
