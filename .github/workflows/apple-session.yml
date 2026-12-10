@@ -1,183 +1,68 @@
-name: Apple Fastlane Session
+
+name: Apple Environment Diagnostics
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
-  issues: read
+
 jobs:
-  apple-login:
-    name: Apple Login and Save Session
+  diagnostics:
+    name: Check Apple Build Environment
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 30
+
     env:
-      GH_TOKEN: ${{ secrets.GH_PAT }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      FASTLANE_USER: ${{ secrets.APPLE_ID }}
-      FASTLANE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       FASTLANE_SKIP_UPDATE_CHECK: "1"
       FASTLANE_HIDE_CHANGELOG: "1"
       FASTLANE_DISABLE_COLORS: "1"
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
-      ISSUE_NUMBER: "1"
+
     steps:
-      - name: Check required secrets
+      - name: Check macOS Environment
         shell: bash
         run: |
           set -euo pipefail
-          for name in GH_TOKEN APPLE_ID APPLE_PASSWORD; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "::error::Missing required secret: $name"
-              exit 1
-            fi
-          done
-          echo "Required secrets are present."
+          echo "Checking macOS..."
+          sw_vers
+          echo "Architecture:"
+          uname -m
+          echo "Ruby:"
+          ruby --version
+          echo "RubyGems:"
+          gem --version
+
       - name: Install Fastlane and Expect
         shell: bash
         run: |
           set -euo pipefail
           gem install fastlane --no-document
           brew install expect
+          echo "Fastlane:"
           fastlane --version
+          echo "Expect:"
           expect -v
-      - name: Authenticate with Apple and save session
+
+      - name: Check Xcode Tools
         shell: bash
         run: |
           set -euo pipefail
-          API="repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100"
-          BASELINE_FILE="$RUNNER_TEMP/baseline-comments.txt"
-          CODE_FILE="$RUNNER_TEMP/apple-verification-code.txt"
-          PROMPT_FILE="$RUNNER_TEMP/apple-prompt-ready"
-          LOG_FILE="$RUNNER_TEMP/fastlane-spaceauth.log"
-          SESSION_FILE="$RUNNER_TEMP/fastlane-session.txt"
-          export BASELINE_FILE CODE_FILE PROMPT_FILE LOG_FILE SESSION_FILE
-          rm -f \
-            "$CODE_FILE" \
-            "$PROMPT_FILE" \
-            "$LOG_FILE" \
-            "$SESSION_FILE"
-          echo "Checking access to Issue #$ISSUE_NUMBER."
-          gh api "$API" --jq '.[].id' > "$BASELINE_FILE"
-          echo "Starting Fastlane Apple authentication."
-          echo "Waiting for Fastlane verification prompt."
-          (
-            for i in $(seq 1 420); do
-              [[ -f "$PROMPT_FILE" ]] && break
-              sleep 1
-            done
-            if [[ ! -f "$PROMPT_FILE" ]]; then
-              exit 1
-            fi
-            echo "Fastlane requested verification."
-            for i in $(seq 1 180); do
-              COMMENTS="$(gh api "$API" 2>/dev/null || true)"
-              if [[ -n "$COMMENTS" ]]; then
-                while IFS=$'\t' read -r comment_id comment_body; do
-                  [[ -z "$comment_id" ]] && continue
-                  if ! grep -Fxq "$comment_id" "$BASELINE_FILE"; then
-                    printf '%s' "$comment_body" > "$CODE_FILE"
-                    exit 0
-                  fi
-                done < <(
-                  printf '%s' "$COMMENTS" |
-                    jq -r --arg actor "$GITHUB_ACTOR" '
-                      .[]
-                      | select(.user.login == $actor)
-                      | select((.body // "") | test("^[0-9]{6}$"))
-                      | [.id, .body]
-                      | @tsv
-                    '
-                )
-              fi
-              sleep 2
-            done
-            exit 1
-          ) &
-          POLLER_PID=$!
-          cleanup() {
-            kill "$POLLER_PID" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          expect <<'EXPECT'
-          set timeout 600
-          log_user 0
-          log_file -noappend $env(LOG_FILE)
-          spawn -noecho fastlane spaceauth -u $env(APPLE_ID)
-          expect {
-            -re {(?i)(verification code|6.?digit code|enter.*code|code:)} {
-              close [open $env(PROMPT_FILE) w]
-              for {set i 0} {$i < 360} {incr i} {
-                if {[file exists $env(CODE_FILE)]} {
-                  break
-                }
-                after 1000
-              }
-              if {![file exists $env(CODE_FILE)]} {
-                puts stderr "Timed out waiting for verification comment."
-                exit 1
-              }
-              set f [open $env(CODE_FILE) r]
-              set code [read $f]
-              close $f
-              if {![regexp {^[0-9]{6}$} $code]} {
-                puts stderr "Invalid verification code format."
-                exit 1
-              }
-              send -- "$code\r"
-              unset code
-              expect {
-                eof {}
-                timeout {
-                  puts stderr "Timed out waiting for Fastlane."
-                  exit 1
-                }
-              }
-            }
-            eof {
-              puts stderr "Fastlane exited before verification."
-              exit 1
-            }
-            timeout {
-              puts stderr "Fastlane verification prompt not detected."
-              exit 1
-            }
-          }
-          set result [wait]
-          if {[lindex $result 3] != 0} {
-            puts stderr "Fastlane authentication failed."
-            exit 1
-          }
-          EXPECT
-          echo "Fastlane process finished."
-          # Remove terminal escape codes and extract the export line.
-          ruby <<'RUBY'
-          log = File.read(ENV.fetch("LOG_FILE"))
-          log.gsub!(/\e\[[0-9;]*[[:alpha:]]/, "")
-          lines = log.lines
-          export_line = lines.reverse.find do |line|
-            line.include?("export FASTLANE_SESSION=")
-          end
-          abort "Fastlane export line was not found." unless export_line
-          match = export_line.match(
-            /export FASTLANE_SESSION='(.*)'/
-          )
-          match ||= export_line.match(
-            /export FASTLANE_SESSION="(.*)"/
-          )
-          abort "Session value could not be extracted." unless match
-          session = match[1].strip
-          abort "Session value is empty." if session.empty?
-          File.write(ENV.fetch("SESSION_FILE"), session)
-          RUBY
-          FASTLANE_SESSION="$(cat "$SESSION_FILE")"
-          if [[ -z "$FASTLANE_SESSION" ]]; then
-            echo "::error::Session is empty."
-            exit 1
-          fi
-          echo "::add-mask::$FASTLANE_SESSION"
-          gh secret set FASTLANE_SESSION \
-            --body "$FASTLANE_SESSION" \
-            --repo "$GITHUB_REPOSITORY"
-          echo "FASTLANE_SESSION saved successfully."
-          echo "Apple session workflow completed."
+          echo "Xcode version:"
+          xcodebuild -version
+          echo "Available SDKs:"
+          xcodebuild -showsdks
+
+      - name: Check Workflow Environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Runner OS: $RUNNER_OS"
+          echo "Runner architecture: $RUNNER_ARCH"
+          echo "Workflow diagnostics completed."
+
+      - name: Complete
+        if: success()
+        run: echo "All environment checks passed."
