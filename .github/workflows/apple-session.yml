@@ -1,5 +1,5 @@
 
-name: Apple Environment Diagnostics
+name: Apple Login
 
 on:
   workflow_dispatch:
@@ -8,61 +8,35 @@ permissions:
   contents: read
 
 jobs:
-  diagnostics:
-    name: Check Apple Build Environment
+  apple-login:
+    name: Start Apple Login
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 15
 
     env:
-      FASTLANE_SKIP_UPDATE_CHECK: "1"
-      FASTLANE_HIDE_CHANGELOG: "1"
-      FASTLANE_DISABLE_COLORS: "1"
-      LANG: en_US.UTF-8
-      LC_ALL: en_US.UTF-8
+      FASTLANE_USER: ${{ secrets.APPLE_ID }}
 
     steps:
-      - name: Check macOS Environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Checking macOS..."
-          sw_vers
-          echo "Architecture:"
-          uname -m
-          echo "Ruby:"
-          ruby --version
-          echo "RubyGems:"
-          gem --version
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Install Fastlane and Expect
-        shell: bash
+      - name: Install Fastlane
         run: |
-          set -euo pipefail
           gem install fastlane --no-document
-          brew install expect
-          echo "Fastlane:"
-          fastlane --version
-          echo "Expect:"
-          expect -v
 
-      - name: Check Xcode Tools
+      - name: Validate Apple ID
         shell: bash
         run: |
-          set -euo pipefail
-          echo "Xcode version:"
-          xcodebuild -version
-          echo "Available SDKs:"
-          xcodebuild -showsdks
+          if [ -z "$FASTLANE_USER" ]; then
+            echo "::error::APPLE_ID GitHub Secret is missing."
+            exit 1
+          fi
+          echo "Apple ID secret is configured."
 
-      - name: Check Workflow Environment
+      - name: Start Apple authentication
         shell: bash
         run: |
-          set -euo pipefail
-          echo "Repository: $GITHUB_REPOSITORY"
-          echo "Runner OS: $RUNNER_OS"
-          echo "Runner architecture: $RUNNER_ARCH"
-          echo "Workflow diagnostics completed."
-
-      - name: Complete
-        if: success()
-        run: echo "All environment checks passed."
+          echo "Apple authentication must be completed interactively."
+          echo "GitHub Actions cannot display Apple's interactive login prompt on your iPhone."
+          echo "No password, verification code, or session token will be collected."
+          echo "This workflow does not create a reusable Fastlane session."
