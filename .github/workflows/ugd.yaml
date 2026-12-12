@@ -1,5 +1,5 @@
 
-name: Generate LOK Development Profiles-v1.1
+name: Generate LOK Development Profiles-v1.2
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   generate:
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 90
 
     env:
       APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -46,7 +46,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "DEVICE_DATA_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          DEVICE_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$DEVICE_PASSWORD"
+          echo "DEVICE_DATA_PASSWORD=$DEVICE_PASSWORD" >> "$GITHUB_ENV"
           echo "OTP_AFTER=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
       - name: Select a healthy Anisette server
@@ -80,30 +82,24 @@ jobs:
                   with urllib.request.urlopen(request, timeout=15) as response:
                       body = response.read()
                       if response.status != 200:
-                          print("HTTP status:", response.status)
                           continue
 
                   data = json.loads(body)
 
-                  if not isinstance(data, dict):
-                      print("Invalid JSON response")
-                      continue
-
-                  if not data.get("client_info") or not data.get("user_agent"):
-                      print("Required V3 fields are missing")
-                      continue
-
-                  selected = server
-                  print("Selected healthy V3 server:", server)
-                  break
+                  if (
+                      isinstance(data, dict)
+                      and data.get("client_info")
+                      and data.get("user_agent")
+                  ):
+                      selected = server
+                      print("Selected Anisette server:", server)
+                      break
 
               except Exception as exc:
                   print("Server unavailable:", type(exc).__name__, str(exc))
 
           if not selected:
-              raise SystemExit(
-                  "No tested Anisette V3 server is responding correctly."
-              )
+              raise SystemExit("No healthy Anisette V3 server found.")
 
           with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write("ANI_SERVER=" + selected + "\n")
@@ -225,14 +221,17 @@ jobs:
               )
           ]
 
-          used_codes = set()
-          retry_delays = [20, 40]
           session = os.path.join(
               os.environ["RUNNER_TEMP"], "session.json"
           )
 
-          for attempt in range(3):
-              print(f"Apple login attempt {attempt + 1}/3")
+          used_codes = set()
+
+          # Four attempts: wait 2, 5, then 10 minutes.
+          retry_delays = [120, 300, 600]
+
+          for attempt in range(4):
+              print(f"Apple login attempt {attempt + 1}/4")
 
               try:
                   os.remove(session)
@@ -251,17 +250,21 @@ jobs:
 
               child.logfile_read = Tee(sys.stdout, output)
 
-              try:
-                  deadline = time.time() + 900
+              deadline = time.time() + 900
+              finished = False
 
+              try:
                   while time.time() < deadline:
-                      index = child.expect([
-                          r"Select option \[1-\d+\]:",
-                          r"Enter 6-digit verification code",
-                          r"Press \[Enter\] to retry code entry",
-                          pexpect.EOF,
-                          pexpect.TIMEOUT
-                      ], timeout=60)
+                      index = child.expect(
+                          [
+                              r"Select option \[1-\d+\]:",
+                              r"Enter 6-digit verification code",
+                              r"Press \[Enter\] to retry code entry",
+                              pexpect.EOF,
+                              pexpect.TIMEOUT
+                          ],
+                          timeout=60
+                      )
 
                       if index == 0:
                           menu = child.before
@@ -289,47 +292,51 @@ jobs:
                           child.sendline("")
 
                       elif index == 3:
+                          finished = True
                           break
 
+                      elif index == 4:
+                          continue
+
+                  if not finished:
+                      print("Login process exceeded its 15-minute limit.")
+                      child.close(force=True)
                   else:
-                      raise RuntimeError("Apple login timed out.")
+                      child.close()
 
               except Exception:
                   child.close(force=True)
                   raise
 
-              child.close()
-
               if child.exitstatus == 0 and os.path.isfile(session):
                   print("Apple login session created.")
                   sys.exit(0)
 
-              text = output.getvalue()
+              login_output = output.getvalue()
 
+              # Retry only when the output explicitly identifies HTTP 503.
               temporary_error = re.search(
-                  r"\b503\b|Service Temporarily Unavailable|"
-                  r"temporarily unavailable|bad response from the server",
-                  text,
+                  r"\b503\b|Service Temporarily Unavailable",
+                  login_output,
                   re.IGNORECASE
               )
 
               if not temporary_error:
                   raise RuntimeError(
-                      "Apple login failed with a non-retryable error. "
-                      "Check the login output above."
+                      "Apple login failed without a confirmed HTTP 503. "
+                      "Do not automatically retry this error."
                   )
 
-              if attempt == 2:
+              if attempt == 3:
                   raise RuntimeError(
-                      "Apple login returned a temporary server error "
-                      "after 3 attempts."
+                      "Apple login returned HTTP 503 after four attempts."
                   )
 
               delay = retry_delays[attempt]
 
               print(
-                  f"Apple server temporary error. "
-                  f"Retrying in {delay} seconds."
+                  f"Apple returned HTTP 503. "
+                  f"Waiting {delay // 60} minute(s) before retry."
               )
 
               time.sleep(delay)
@@ -372,9 +379,7 @@ jobs:
 
           if result.returncode != 0:
               print(result.stderr)
-              raise SystemExit(
-                  "Could not retrieve Apple Developer Teams."
-              )
+              raise SystemExit("Could not retrieve Apple Developer Teams.")
 
           matches = re.findall(
               r"\(ID:\s*([A-Z0-9]+),\s*Type:",
@@ -382,16 +387,14 @@ jobs:
           )
 
           if not matches:
-              raise SystemExit(
-                  "No Developer Team was returned by Apple."
-              )
+              raise SystemExit("No Developer Team was returned by Apple.")
 
           expected = os.environ["TEAM_ID"]
 
           if matches[0] != expected:
               raise SystemExit(
                   f"First Team is {matches[0]}, expected {expected}. "
-                  "Stopping to prevent creating profiles for the wrong Team."
+                  "Stopping to prevent using the wrong Team."
               )
 
           print("Personal Team verified:", expected)
