@@ -15,17 +15,15 @@ concurrency:
 jobs:
   generate:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     env:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      GITHUB_ACTOR: ${{ github.actor }}
-
+      GH_ACTOR: ${{ github.actor }}
       TEAM_ID: "7GZCZ57D6F"
-      ANI_SERVER: "https://new.ani.sidestore.io"
       OTP_ISSUE: "1"
 
     steps:
@@ -33,17 +31,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           test -n "$APPLE_ID" || {
             echo "::error::Missing APPLE_ID secret"
             exit 1
           }
-
           test -n "$APPLE_PASSWORD" || {
             echo "::error::Missing APPLE_PASSWORD secret"
             exit 1
           }
-
           gh --version
           echo "Apple credentials are configured."
 
@@ -51,20 +46,75 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           echo "DEVICE_DATA_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
           echo "OTP_AFTER=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      - name: Select a healthy Anisette server
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import urllib.request
+          import urllib.error
+          import os
+
+          servers = [
+              "https://mac-ani.jkcoxson.com",
+              "https://new.ani.sidestore.io",
+              "https://ani.sidestore.io",
+          ]
+
+          selected = None
+
+          for server in servers:
+              url = server + "/v3/client_info"
+              print("Checking:", url)
+
+              try:
+                  request = urllib.request.Request(
+                      url,
+                      headers={"User-Agent": "LOK-Profile-Generator"}
+                  )
+                  with urllib.request.urlopen(request, timeout=15) as response:
+                      body = response.read()
+                      if response.status != 200:
+                          print("HTTP status:", response.status)
+                          continue
+
+                  data = json.loads(body)
+                  if not isinstance(data, dict):
+                      print("Invalid JSON response")
+                      continue
+
+                  if not data.get("client_info") or not data.get("user_agent"):
+                      print("Required V3 fields are missing")
+                      continue
+
+                  selected = server
+                  print("Selected healthy V3 server:", server)
+                  break
+
+              except Exception as exc:
+                  print("Server unavailable:", type(exc).__name__, str(exc))
+
+          if not selected:
+              raise SystemExit(
+                  "No tested Anisette V3 server is responding correctly."
+              )
+
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write("ANI_SERVER=" + selected + "\n")
+          PY
 
       - name: Checkout SideSign
         shell: bash
         run: |
           set -euo pipefail
-
           git clone https://github.com/SideStore/SideSign.git \
             "$RUNNER_TEMP/SideSign"
-
           cd "$RUNNER_TEMP/SideSign"
-
           git checkout 752d1ef602aa792a432ffa1e71646dc1ecf7363c
 
       - name: Build SideSign
@@ -72,22 +122,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           swift --version
-
-          swift build \
-            --configuration release \
-            --product sidesign
-
+          swift build --configuration release --product sidesign
           test -x .build/release/sidesign
-
           echo "SIDESIGN=$RUNNER_TEMP/SideSign/.build/release/sidesign" >> "$GITHUB_ENV"
 
       - name: Install OTP automation
         shell: bash
         run: |
           set -euo pipefail
-
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install pexpect
 
@@ -128,7 +171,7 @@ jobs:
                           created = comment.get("created_at", "")
                           body = comment.get("body", "")
 
-                          if user != os.environ["GITHUB_ACTOR"]:
+                          if user != os.environ["GH_ACTOR"]:
                               continue
 
                           if created < os.environ["OTP_AFTER"]:
@@ -170,6 +213,8 @@ jobs:
               )
           ]
 
+          print("Using Anisette server:", os.environ["ANI_SERVER"])
+
           child = pexpect.spawn(
               command[0],
               command[1:],
@@ -194,7 +239,6 @@ jobs:
 
                   if index == 0:
                       menu = child.before
-
                       match = re.search(
                           r"\[(\d+)\]\s+Apple Devices", menu
                       )
@@ -204,8 +248,12 @@ jobs:
                               r"\[(\d+)\].*\(Default\)", menu
                           )
 
-                      option = match.group(1) if match else "1"
+                      if not match:
+                          raise RuntimeError(
+                              "Could not identify a safe Apple 2FA option."
+                          )
 
+                      option = match.group(1)
                       print("Selecting Apple verification method.")
                       child.sendline(option)
 
@@ -284,7 +332,9 @@ jobs:
 
           if result.returncode != 0:
               print(result.stderr)
-              raise SystemExit("Could not retrieve Apple Developer Teams.")
+              raise SystemExit(
+                  "Could not retrieve Apple Developer Teams."
+              )
 
           matches = re.findall(
               r"\(ID:\s*([A-Z0-9]+),\s*Type:",
@@ -292,7 +342,9 @@ jobs:
           )
 
           if not matches:
-              raise SystemExit("No Developer Team was returned by Apple.")
+              raise SystemExit(
+                  "No Developer Team was returned by Apple."
+              )
 
           expected = os.environ["TEAM_ID"]
 
@@ -315,7 +367,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           "$SIDESIGN" dev profiles create \
             --bundle-id app.pig365.LOK \
             --type ios \
@@ -325,14 +376,12 @@ jobs:
             --machine-password "$DEVICE_DATA_PASSWORD" \
             --machine-path "$RUNNER_TEMP/device.dat" \
             --session "$RUNNER_TEMP/session.json"
-
           test -s artifacts/LOK.mobileprovision
 
       - name: Create LOK Admin Development Profile
         shell: bash
         run: |
           set -euo pipefail
-
           "$SIDESIGN" dev profiles create \
             --bundle-id app.pig365.LOKadmin \
             --type ios \
@@ -342,7 +391,6 @@ jobs:
             --machine-password "$DEVICE_DATA_PASSWORD" \
             --machine-path "$RUNNER_TEMP/device.dat" \
             --session "$RUNNER_TEMP/session.json"
-
           test -s artifacts/LOKadmin.mobileprovision
 
       - name: Decode and validate profiles
@@ -355,10 +403,7 @@ jobs:
             decoded="$RUNNER_TEMP/${bundle}.plist"
 
             test -s "$profile"
-
-            security cms -D \
-              -i "$profile" \
-              -o "$decoded"
+            security cms -D -i "$profile" -o "$decoded"
 
             actual=$(
               /usr/libexec/PlistBuddy \
