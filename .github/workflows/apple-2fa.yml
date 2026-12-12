@@ -1,5 +1,5 @@
 
-name: Generate LOK Development Profiles
+name: Generate LOK Development Profiles-b
 
 on:
   workflow_dispatch:
