@@ -1,0 +1,354 @@
+
+name: Generate LOK Development Profiles
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: lok-development-profiles
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    env:
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      GITHUB_ACTOR: ${{ github.actor }}
+
+      TEAM_ID: "7GZCZ57D6F"
+      ANI_SERVER: "https://new.ani.sidestore.io"
+      OTP_ISSUE: "1"
+
+    steps:
+      - name: Check credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_ID" || {
+            echo "::error::Missing APPLE_ID secret"
+            exit 1
+          }
+          test -n "$APPLE_PASSWORD" || {
+            echo "::error::Missing APPLE_PASSWORD secret"
+            exit 1
+          }
+          echo "Apple credentials are configured."
+
+      - name: Prepare temporary credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "DEVICE_DATA_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          echo "OTP_AFTER=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      - name: Checkout SideSign
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone https://github.com/SideStore/SideSign.git \
+            "$RUNNER_TEMP/SideSign"
+
+          cd "$RUNNER_TEMP/SideSign"
+
+          git checkout 752d1ef602aa792a432ffa1e71646dc1ecf7363c
+
+      - name: Build SideSign
+        working-directory: ${{ runner.temp }}/SideSign
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          swift --version
+
+          swift build \
+            --configuration release \
+            --product sidesign
+
+          test -x .build/release/sidesign
+
+          echo "SIDESIGN=$RUNNER_TEMP/SideSign/.build/release/sidesign" >> "$GITHUB_ENV"
+
+      - name: Install OTP automation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install pexpect
+
+      - name: Login to Apple and receive 2FA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/apple_login.py" <<'PY'
+          import os
+          import re
+          import sys
+          import json
+          import time
+          import subprocess
+          import datetime
+          import pexpect
+
+          def get_otp(used):
+              deadline = time.time() + 600
+
+              while time.time() < deadline:
+                  try:
+                      result = subprocess.run(
+                          [
+                              "gh", "api",
+                              f"repos/{os.environ['GH_REPO']}/issues/"
+                              f"{os.environ['OTP_ISSUE']}/comments?per_page=100"
+                          ],
+                          capture_output=True,
+                          text=True,
+                          check=True
+                      )
+
+                      comments = json.loads(result.stdout)
+
+                      for comment in reversed(comments):
+                          user = comment.get("user", {}).get("login", "")
+                          created = comment.get("created_at", "")
+                          body = comment.get("body", "")
+
+                          if user != os.environ["GITHUB_ACTOR"]:
+                              continue
+
+                          if created < os.environ["OTP_AFTER"]:
+                              continue
+
+                          codes = re.findall(
+                              r"(?<!\d)\d{6}(?!\d)", body
+                          )
+
+                          if len(codes) != 1:
+                              continue
+
+                          code = codes[0]
+
+                          if code not in used:
+                              used.add(code)
+                              print("A new OTP comment was found.")
+                              return code
+
+                  except Exception as exc:
+                      print("Waiting for OTP comment:", str(exc))
+
+                  time.sleep(8)
+
+              raise RuntimeError("Timed out waiting for OTP in Issue #1.")
+
+          command = [
+              os.environ["SIDESIGN"],
+              "dev", "login",
+              "--apple-id", os.environ["APPLE_ID"],
+              "--password", os.environ["APPLE_PASSWORD"],
+              "--using-team-id", os.environ["TEAM_ID"],
+              "--server", os.environ["ANI_SERVER"],
+              "--machine-password", os.environ["DEVICE_DATA_PASSWORD"],
+              "--machine-path", os.path.join(
+                  os.environ["RUNNER_TEMP"], "device.dat"
+              ),
+              "--session", os.path.join(
+                  os.environ["RUNNER_TEMP"], "session.json"
+              )
+          ]
+
+          child = pexpect.spawn(
+              command[0],
+              command[1:],
+              encoding="utf-8",
+              timeout=60,
+              env=os.environ.copy()
+          )
+
+          child.logfile_read = sys.stdout
+          used_codes = set()
+          deadline = time.time() + 900
+
+          while time.time() < deadline:
+              try:
+                  index = child.expect([
+                      r"Select option \[1-\d+\]:",
+                      r"Enter 6-digit verification code",
+                      r"Press \[Enter\] to retry code entry",
+                      pexpect.EOF,
+                      pexpect.TIMEOUT
+                  ], timeout=60)
+
+                  if index == 0:
+                      menu = child.before
+
+                      match = re.search(
+                          r"\[(\d+)\]\s+Apple Devices", menu
+                      )
+
+                      if not match:
+                          match = re.search(
+                              r"\[(\d+)\].*\(Default\)", menu
+                          )
+
+                      option = match.group(1) if match else "1"
+                      print("Selecting Apple verification method.")
+                      child.sendline(option)
+
+                  elif index == 1:
+                      code = get_otp(used_codes)
+                      child.sendline(code)
+
+                  elif index == 2:
+                      child.sendline("")
+
+                  elif index == 3:
+                      break
+
+                  elif index == 4:
+                      continue
+
+              except Exception as exc:
+                  child.close()
+                  raise RuntimeError(
+                      "Apple login or 2FA interaction failed: " + str(exc)
+                  )
+
+          else:
+              child.close()
+              raise RuntimeError("Apple login timed out.")
+
+          child.close()
+
+          if child.exitstatus != 0:
+              raise RuntimeError(
+                  f"SideSign login exited with {child.exitstatus}"
+              )
+
+          session = os.path.join(
+              os.environ["RUNNER_TEMP"], "session.json"
+          )
+
+          if not os.path.isfile(session):
+              raise RuntimeError("Apple session file was not created.")
+
+          print("Apple login session created.")
+          PY
+
+          "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/apple_login.py"
+
+      - name: Verify Personal Team
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SIDESIGN" dev teams \
+            --using-team-id "$TEAM_ID" \
+            --server "$ANI_SERVER" \
+            --machine-password "$DEVICE_DATA_PASSWORD" \
+            --machine-path "$RUNNER_TEMP/device.dat" \
+            --session "$RUNNER_TEMP/session.json"
+
+      - name: Create LOK Development Profile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifacts
+
+          "$SIDESIGN" dev profiles create \
+            --bundle-id app.pig365.LOK \
+            --type ios \
+            --xcode \
+            --output artifacts/LOK.mobileprovision \
+            --using-team-id "$TEAM_ID" \
+            --server "$ANI_SERVER" \
+            --machine-password "$DEVICE_DATA_PASSWORD" \
+            --machine-path "$RUNNER_TEMP/device.dat" \
+            --session "$RUNNER_TEMP/session.json"
+
+      - name: Create LOK Admin Development Profile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SIDESIGN" dev profiles create \
+            --bundle-id app.pig365.LOKadmin \
+            --type ios \
+            --xcode \
+            --output artifacts/LOKadmin.mobileprovision \
+            --using-team-id "$TEAM_ID" \
+            --server "$ANI_SERVER" \
+            --machine-password "$DEVICE_DATA_PASSWORD" \
+            --machine-path "$RUNNER_TEMP/device.dat" \
+            --session "$RUNNER_TEMP/session.json"
+
+      - name: Decode and validate profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for bundle in LOK LOKadmin; do
+            profile="artifacts/${bundle}.mobileprovision"
+            decoded="$RUNNER_TEMP/${bundle}.plist"
+
+            test -s "$profile"
+
+            security cms -D \
+              -i "$profile" \
+              -o "$decoded"
+
+            actual=$(
+              /usr/libexec/PlistBuddy \
+                -c "Print :Entitlements:application-identifier" \
+                "$decoded"
+            )
+
+            expected="$TEAM_ID.app.pig365.${bundle}"
+
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Bundle ID mismatch for $bundle"
+              echo "Expected: $expected"
+              echo "Actual: $actual"
+              exit 1
+            fi
+
+            uuid=$(
+              /usr/libexec/PlistBuddy \
+                -c "Print :UUID" "$decoded"
+            )
+
+            echo "$bundle profile validated: $uuid"
+          done
+
+      - name: Upload Development Profiles
+        uses: actions/upload-artifact@v4
+        with:
+          name: LOK-Development-Profiles
+          path: |
+            artifacts/LOK.mobileprovision
+            artifacts/LOKadmin.mobileprovision
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Cleanup temporary credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/SideSign"
+          rm -f "$RUNNER_TEMP/session.json"
+          rm -f "$RUNNER_TEMP/device.dat"
+          rm -f "$RUNNER_TEMP/apple_login.py"
+          rm -f "$RUNNER_TEMP/venv"
+          rm -f "$RUNNER_TEMP/LOK.plist"
+          rm -f "$RUNNER_TEMP/LOKadmin.plist"
