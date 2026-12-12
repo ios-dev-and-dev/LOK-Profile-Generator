@@ -1,5 +1,5 @@
 
-name: Generate LOK Development Profiles
+name: Generate LOK Development Profiles-v1.1
 
 on:
   workflow_dispatch:
@@ -57,7 +57,6 @@ jobs:
           python3 - <<'PY'
           import json
           import urllib.request
-          import urllib.error
           import os
 
           servers = [
@@ -77,6 +76,7 @@ jobs:
                       url,
                       headers={"User-Agent": "LOK-Profile-Generator"}
                   )
+
                   with urllib.request.urlopen(request, timeout=15) as response:
                       body = response.read()
                       if response.status != 200:
@@ -84,6 +84,7 @@ jobs:
                           continue
 
                   data = json.loads(body)
+
                   if not isinstance(data, dict):
                       print("Invalid JSON response")
                       continue
@@ -147,6 +148,20 @@ jobs:
           import time
           import subprocess
           import pexpect
+          import io
+
+          class Tee:
+              def __init__(self, *streams):
+                  self.streams = streams
+
+              def write(self, data):
+                  for stream in self.streams:
+                      stream.write(data)
+                      stream.flush()
+
+              def flush(self):
+                  for stream in self.streams:
+                      stream.flush()
 
           def get_otp(used):
               deadline = time.time() + 600
@@ -167,18 +182,15 @@ jobs:
                       comments = json.loads(result.stdout)
 
                       for comment in reversed(comments):
-                          user = comment.get("user", {}).get("login", "")
-                          created = comment.get("created_at", "")
-                          body = comment.get("body", "")
-
-                          if user != os.environ["GH_ACTOR"]:
+                          if comment.get("user", {}).get("login", "") != os.environ["GH_ACTOR"]:
                               continue
 
-                          if created < os.environ["OTP_AFTER"]:
+                          if comment.get("created_at", "") < os.environ["OTP_AFTER"]:
                               continue
 
                           codes = re.findall(
-                              r"(?<!\d)\d{6}(?!\d)", body
+                              r"(?<!\d)\d{6}(?!\d)",
+                              comment.get("body", "")
                           )
 
                           if len(codes) != 1:
@@ -188,15 +200,15 @@ jobs:
 
                           if code not in used:
                               used.add(code)
-                              print("A new OTP comment was found.")
+                              print("New OTP comment received.")
                               return code
 
                   except Exception as exc:
-                      print("Waiting for OTP comment:", str(exc))
+                      print("Waiting for OTP:", str(exc))
 
                   time.sleep(8)
 
-              raise RuntimeError("Timed out waiting for OTP in Issue #1.")
+              raise RuntimeError("Timed out waiting for OTP.")
 
           command = [
               os.environ["SIDESIGN"],
@@ -213,88 +225,116 @@ jobs:
               )
           ]
 
-          print("Using Anisette server:", os.environ["ANI_SERVER"])
-
-          child = pexpect.spawn(
-              command[0],
-              command[1:],
-              encoding="utf-8",
-              timeout=60,
-              env=os.environ.copy()
-          )
-
-          child.logfile_read = sys.stdout
           used_codes = set()
-          deadline = time.time() + 900
-
-          while time.time() < deadline:
-              try:
-                  index = child.expect([
-                      r"Select option \[1-\d+\]:",
-                      r"Enter 6-digit verification code",
-                      r"Press \[Enter\] to retry code entry",
-                      pexpect.EOF,
-                      pexpect.TIMEOUT
-                  ], timeout=60)
-
-                  if index == 0:
-                      menu = child.before
-                      match = re.search(
-                          r"\[(\d+)\]\s+Apple Devices", menu
-                      )
-
-                      if not match:
-                          match = re.search(
-                              r"\[(\d+)\].*\(Default\)", menu
-                          )
-
-                      if not match:
-                          raise RuntimeError(
-                              "Could not identify a safe Apple 2FA option."
-                          )
-
-                      option = match.group(1)
-                      print("Selecting Apple verification method.")
-                      child.sendline(option)
-
-                  elif index == 1:
-                      code = get_otp(used_codes)
-                      child.sendline(code)
-
-                  elif index == 2:
-                      child.sendline("")
-
-                  elif index == 3:
-                      break
-
-                  elif index == 4:
-                      continue
-
-              except Exception as exc:
-                  child.close()
-                  raise RuntimeError(
-                      "Apple login or 2FA interaction failed: " + str(exc)
-                  )
-
-          else:
-              child.close()
-              raise RuntimeError("Apple login timed out.")
-
-          child.close()
-
-          if child.exitstatus != 0:
-              raise RuntimeError(
-                  f"SideSign login exited with {child.exitstatus}"
-              )
-
+          retry_delays = [20, 40]
           session = os.path.join(
               os.environ["RUNNER_TEMP"], "session.json"
           )
 
-          if not os.path.isfile(session):
-              raise RuntimeError("Apple session file was not created.")
+          for attempt in range(3):
+              print(f"Apple login attempt {attempt + 1}/3")
 
-          print("Apple login session created.")
+              try:
+                  os.remove(session)
+              except FileNotFoundError:
+                  pass
+
+              output = io.StringIO()
+
+              child = pexpect.spawn(
+                  command[0],
+                  command[1:],
+                  encoding="utf-8",
+                  timeout=60,
+                  env=os.environ.copy()
+              )
+
+              child.logfile_read = Tee(sys.stdout, output)
+
+              try:
+                  deadline = time.time() + 900
+
+                  while time.time() < deadline:
+                      index = child.expect([
+                          r"Select option \[1-\d+\]:",
+                          r"Enter 6-digit verification code",
+                          r"Press \[Enter\] to retry code entry",
+                          pexpect.EOF,
+                          pexpect.TIMEOUT
+                      ], timeout=60)
+
+                      if index == 0:
+                          menu = child.before
+
+                          match = re.search(
+                              r"\[(\d+)\]\s+Apple Devices", menu
+                          )
+
+                          if not match:
+                              match = re.search(
+                                  r"\[(\d+)\].*\(Default\)", menu
+                              )
+
+                          if not match:
+                              raise RuntimeError(
+                                  "Could not identify a safe Apple 2FA option."
+                              )
+
+                          child.sendline(match.group(1))
+
+                      elif index == 1:
+                          child.sendline(get_otp(used_codes))
+
+                      elif index == 2:
+                          child.sendline("")
+
+                      elif index == 3:
+                          break
+
+                  else:
+                      raise RuntimeError("Apple login timed out.")
+
+              except Exception:
+                  child.close(force=True)
+                  raise
+
+              child.close()
+
+              if child.exitstatus == 0 and os.path.isfile(session):
+                  print("Apple login session created.")
+                  sys.exit(0)
+
+              text = output.getvalue()
+
+              temporary_error = re.search(
+                  r"\b503\b|Service Temporarily Unavailable|"
+                  r"temporarily unavailable|bad response from the server",
+                  text,
+                  re.IGNORECASE
+              )
+
+              if not temporary_error:
+                  raise RuntimeError(
+                      "Apple login failed with a non-retryable error. "
+                      "Check the login output above."
+                  )
+
+              if attempt == 2:
+                  raise RuntimeError(
+                      "Apple login returned a temporary server error "
+                      "after 3 attempts."
+                  )
+
+              delay = retry_delays[attempt]
+
+              print(
+                  f"Apple server temporary error. "
+                  f"Retrying in {delay} seconds."
+              )
+
+              time.sleep(delay)
+
+          raise RuntimeError("Apple login failed.")
           PY
 
           "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/apple_login.py"
