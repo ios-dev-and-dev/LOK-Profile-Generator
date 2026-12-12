@@ -1,0 +1,530 @@
+name: Generate LOK Development Profiles
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: lok-development-profiles
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    if: github.actor == 'ggghhh-7000'
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    env:
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      GH_TOKEN: ${{ github.token }}
+      TEAM_ID: "7GZCZ57D6F"
+      LIB_DIR: ${{ runner.temp }}/anisette-libs
+      SIDESIGN_SOURCE: ${{ runner.temp }}/SideSign
+
+    steps:
+      - name: Check Apple credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_ID"
+          test -n "$APPLE_PASSWORD"
+
+      - name: Prepare temporary passwords
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SESSION_PASSWORD="$(openssl rand -hex 32)"
+          MACHINE_PASSWORD="$(openssl rand -hex 32)"
+
+          echo "::add-mask::$SESSION_PASSWORD"
+          echo "::add-mask::$MACHINE_PASSWORD"
+
+          echo "SESSION_PASSWORD=$SESSION_PASSWORD" >> "$GITHUB_ENV"
+          echo "MACHINE_PASSWORD=$MACHINE_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Download SideSign source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone https://github.com/SideStore/SideSign.git \
+            "$SIDESIGN_SOURCE"
+
+          git -C "$SIDESIGN_SOURCE" checkout \
+            752d1ef602aa792a432ffa1e71646dc1ecf7363c
+
+      - name: Build SideSign
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          swift build \
+            --package-path "$SIDESIGN_SOURCE" \
+            -c release \
+            --product sidesign
+
+          BIN_DIR="$(
+            swift build \
+              --package-path "$SIDESIGN_SOURCE" \
+              -c release \
+              --show-bin-path
+          )"
+
+          test -x "$BIN_DIR/sidesign"
+
+          echo "SIDESIGN_BIN=$BIN_DIR/sidesign" >> "$GITHUB_ENV"
+
+      - name: Prepare local Anisette libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$LIB_DIR"
+
+          curl -fL --retry 3 \
+            "https://apps.mzstatic.com/content/android-apple-music-apk/applemusic.apk" \
+            -o "$RUNNER_TEMP/applemusic.apk"
+
+          unzip -tq "$RUNNER_TEMP/applemusic.apk"
+
+          unzip -jo "$RUNNER_TEMP/applemusic.apk" \
+            "lib/arm64-v8a/libCoreADI.so" \
+            "lib/arm64-v8a/libstoreservicescore.so" \
+            -d "$LIB_DIR"
+
+          test -s "$LIB_DIR/libCoreADI.so"
+          test -s "$LIB_DIR/libstoreservicescore.so"
+
+      - name: Verify local Anisette generation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SIDESIGN_BIN" anisette \
+            --local "$LIB_DIR" \
+            --machine-password "$MACHINE_PASSWORD" \
+            --json \
+            > "$RUNNER_TEMP/anisette.json" \
+            2> "$RUNNER_TEMP/anisette.stderr"
+
+          python3 - "$RUNNER_TEMP/anisette.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              data = json.load(f)
+
+          required = [
+              "X-Apple-I-MD-M",
+              "X-Apple-I-MD",
+              "X-Apple-I-MD-LU",
+              "X-Apple-I-MD-RINFO",
+              "X-Mme-Device-Id",
+              "X-Apple-I-SRL-NO",
+              "X-MMe-Client-Info",
+              "User-Agent",
+              "X-Apple-I-Client-Time",
+              "X-Apple-Locale",
+              "X-Apple-I-TimeZone",
+          ]
+
+          missing = [
+              key for key in required
+              if not isinstance(data.get(key), str) or not data[key]
+          ]
+
+          if missing:
+              raise SystemExit(
+                  "Local Anisette data is incomplete: " + ", ".join(missing)
+              )
+
+          print("Local Anisette data is valid.")
+          PY
+
+      - name: Apple login and Issue #1 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import pty
+          import re
+          import select
+          import subprocess
+          import sys
+          import time
+          import json
+          import urllib.request
+          import datetime
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          actor = "ggghhh-7000"
+
+          started = datetime.datetime.now(datetime.timezone.utc)
+          used_comments = set()
+
+          command = [
+              os.environ["SIDESIGN_BIN"],
+              "dev", "login",
+              "--apple-id", os.environ["APPLE_ID"],
+              "--password", os.environ["APPLE_PASSWORD"],
+              "--encrypt-password", os.environ["SESSION_PASSWORD"],
+              "--machine-password", os.environ["MACHINE_PASSWORD"],
+              "--local", os.environ["LIB_DIR"],
+          ]
+
+          def latest_code():
+              url = (
+                  f"https://api.github.com/repos/{repo}"
+                  "/issues/1/comments?per_page=100"
+              )
+
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  comments = json.loads(response.read())
+
+              comments.sort(
+                  key=lambda item: item.get("created_at", "")
+              )
+
+              for comment in reversed(comments):
+                  if comment.get("id") in used_comments:
+                      continue
+
+                  if comment.get("user", {}).get("login") != actor:
+                      continue
+
+                  created = datetime.datetime.fromisoformat(
+                      comment["created_at"].replace("Z", "+00:00")
+                  )
+
+                  if created < started:
+                      continue
+
+                  codes = re.findall(
+                      r"(?<!\d)\d{6}(?!\d)",
+                      comment.get("body", ""),
+                  )
+
+                  if len(codes) == 1:
+                      used_comments.add(comment["id"])
+                      return codes[0]
+
+              return None
+
+          master, slave = pty.openpty()
+
+          process = subprocess.Popen(
+              command,
+              stdin=slave,
+              stdout=slave,
+              stderr=slave,
+              close_fds=True,
+          )
+
+          os.close(slave)
+
+          buffer = ""
+          method_sent = False
+          code_count = 0
+          deadline = time.time() + 600
+
+          print("SideSign Apple login started.")
+          print("Waiting for Apple verification if requested.")
+
+          try:
+              while time.time() < deadline:
+                  ready, _, _ = select.select([master], [], [], 1)
+
+                  if ready:
+                      try:
+                          chunk = os.read(master, 4096).decode(
+                              "utf-8", errors="ignore"
+                          )
+                      except OSError:
+                          break
+
+                      if not chunk:
+                          break
+
+                      print(chunk, end="", flush=True)
+                      buffer += chunk
+
+                      if not method_sent:
+                          prompt = re.search(
+                              r"Select option \[(\d+)-(\d+)\]:",
+                              buffer,
+                          )
+
+                          if prompt:
+                              defaults = re.findall(
+                                  r"^\s*\[(\d+)\]\s+.*\(Default\)",
+                                  buffer,
+                                  re.MULTILINE,
+                              )
+
+                              choice = defaults[-1] if defaults else "1"
+
+                              os.write(
+                                  master,
+                                  (choice + "\n").encode(),
+                              )
+
+                              method_sent = True
+                              buffer = ""
+
+                      code_prompt = re.search(
+                          r"Enter 6-digit (?:verification )?code",
+                          buffer,
+                          re.IGNORECASE,
+                      )
+
+                      if code_prompt:
+                          print(
+                              "\nWaiting for a new six-digit code "
+                              "in Issue #1."
+                          )
+
+                          code = None
+
+                          while time.time() < deadline:
+                              try:
+                                  code = latest_code()
+                              except Exception:
+                                  code = None
+
+                              if code:
+                                  break
+
+                              time.sleep(3)
+
+                          if not code:
+                              raise RuntimeError(
+                                  "Timed out waiting for Issue #1 OTP."
+                              )
+
+                          os.write(master, (code + "\n").encode())
+                          code_count += 1
+                          print("Verification code submitted.")
+
+                          buffer = ""
+
+                  if process.poll() is not None:
+                      break
+
+              if process.poll() is None:
+                  process.kill()
+                  raise RuntimeError("Apple login timed out.")
+
+              if process.returncode != 0:
+                  raise RuntimeError("SideSign Apple login failed.")
+
+              print("Apple login completed.")
+
+          except Exception as error:
+              if process.poll() is None:
+                  process.kill()
+
+              print(str(error), file=sys.stderr)
+              sys.exit(1)
+
+          finally:
+              os.close(master)
+          PY
+
+      - name: Verify Personal Team
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SIDESIGN_BIN" dev teams \
+            --using-team-id "$TEAM_ID" \
+            --password "$SESSION_PASSWORD" \
+            --machine-password "$MACHINE_PASSWORD" \
+            --local "$LIB_DIR" \
+            | tee "$RUNNER_TEMP/teams.txt"
+
+          grep -F "ID: $TEAM_ID" "$RUNNER_TEMP/teams.txt"
+          grep -F "Type: 3" "$RUNNER_TEMP/teams.txt"
+
+      - name: Verify existing App IDs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SIDESIGN_BIN" dev appids list \
+            --using-team-id "$TEAM_ID" \
+            --password "$SESSION_PASSWORD" \
+            --machine-password "$MACHINE_PASSWORD" \
+            --local "$LIB_DIR" \
+            | tee "$RUNNER_TEMP/appids.txt"
+
+          grep -F "app.pig365.LOK" "$RUNNER_TEMP/appids.txt"
+          grep -F "app.pig365.LOKadmin" "$RUNNER_TEMP/appids.txt"
+
+      - name: Verify registered iPhone
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SIDESIGN_BIN" dev devices list \
+            --using-team-id "$TEAM_ID" \
+            --password "$SESSION_PASSWORD" \
+            --machine-password "$MACHINE_PASSWORD" \
+            --local "$LIB_DIR" \
+            | tee "$RUNNER_TEMP/devices.txt"
+
+          grep -q "UDID:" "$RUNNER_TEMP/devices.txt"
+
+      - name: Verify existing development certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SIDESIGN_BIN" dev certs list \
+            --using-team-id "$TEAM_ID" \
+            --password "$SESSION_PASSWORD" \
+            --machine-password "$MACHINE_PASSWORD" \
+            --local "$LIB_DIR" \
+            | tee "$RUNNER_TEMP/certs.txt"
+
+          if ! grep -q "Serial:" "$RUNNER_TEMP/certs.txt"; then
+            echo "::error::No existing development certificate found."
+            exit 1
+          fi
+
+      - name: Create LOK profile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p profiles
+
+          "$SIDESIGN_BIN" dev profiles create \
+            --bundle-id "app.pig365.LOK" \
+            --type ios \
+            --name "LOK iOS Development" \
+            --output "profiles/app.pig365.LOK.mobileprovision" \
+            --using-team-id "$TEAM_ID" \
+            --password "$SESSION_PASSWORD" \
+            --machine-password "$MACHINE_PASSWORD" \
+            --local "$LIB_DIR"
+
+      - name: Create LOKAdmin profile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SIDESIGN_BIN" dev profiles create \
+            --bundle-id "app.pig365.LOKadmin" \
+            --type ios \
+            --name "LOKAdmin iOS Development" \
+            --output "profiles/app.pig365.LOKadmin.mobileprovision" \
+            --using-team-id "$TEAM_ID" \
+            --password "$SESSION_PASSWORD" \
+            --machine-password "$MACHINE_PASSWORD" \
+            --local "$LIB_DIR"
+
+      - name: Decode and validate both profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import plistlib
+          import subprocess
+          import os
+
+          team = os.environ["TEAM_ID"]
+
+          expected = {
+              "profiles/app.pig365.LOK.mobileprovision":
+                  "app.pig365.LOK",
+              "profiles/app.pig365.LOKadmin.mobileprovision":
+                  "app.pig365.LOKadmin",
+          }
+
+          for path, bundle in expected.items():
+              if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                  raise SystemExit(f"Missing profile: {path}")
+
+              decoded = subprocess.check_output([
+                  "security", "cms", "-D", "-i", path
+              ])
+
+              profile = plistlib.loads(decoded)
+              entitlements = profile.get("Entitlements", {})
+
+              app_identifier = entitlements.get(
+                  "application-identifier", ""
+              )
+
+              prefixes = profile.get(
+                  "ApplicationIdentifierPrefix", []
+              )
+
+              if not any(
+                  app_identifier == f"{prefix}.{bundle}"
+                  for prefix in prefixes
+              ):
+                  raise SystemExit(
+                      f"Wrong Bundle ID in {path}: {app_identifier}"
+                  )
+
+              if team not in profile.get("TeamIdentifier", []):
+                  raise SystemExit(f"Wrong Team ID in {path}")
+
+              if entitlements.get("get-task-allow") is not True:
+                  raise SystemExit(
+                      f"Not a Development profile: {path}"
+                  )
+
+              if not profile.get("ProvisionedDevices"):
+                  raise SystemExit(
+                      f"No registered devices in {path}"
+                  )
+
+              print(
+                  f"VALID: {bundle} | "
+                  f"UUID: {profile.get('UUID')} | "
+                  f"Expires: {profile.get('ExpirationDate')}"
+              )
+          PY
+
+      - name: Upload both mobileprovision files
+        uses: actions/upload-artifact@v4
+        with:
+          name: LOK-Development-Profiles
+          path: profiles/*.mobileprovision
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove temporary credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$HOME/.sidesign"
+          rm -rf "$SIDESIGN_SOURCE"
+          rm -rf "$LIB_DIR"
+          rm -f "$RUNNER_TEMP/applemusic.apk"
+          rm -f "$RUNNER_TEMP/anisette.json"
+          rm -f "$RUNNER_TEMP/anisette.stderr"
+          rm -f "$RUNNER_TEMP/teams.txt"
+          rm -f "$RUNNER_TEMP/appids.txt"
+          rm -f "$RUNNER_TEMP/devices.txt"
+          rm -f "$RUNNER_TEMP/certs.txt"
