@@ -1,0 +1,216 @@
+
+name: Apple 2FA Login and Profile Generation
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  apple-session-profile:
+    name: Apple Login and Profile Test
+    if: >
+      github.event.issue.number == 1 &&
+      github.event.issue.pull_request == null &&
+      github.event.comment.user.login == 'ggghhh-7000'
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    env:
+      FASTLANE_USER: ${{ secrets.APPLE_ID }}
+      FASTLANE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_ALLOW_PIPED_INPUT: "1"
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+
+    steps:
+      - name: Validate Apple credentials and read Issue 1 code
+        shell: bash
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$FASTLANE_USER" || -z "$FASTLANE_PASSWORD" ]]; then
+            echo "::error::Missing APPLE_ID or APPLE_PASSWORD secret."
+            exit 1
+          fi
+
+          OTP="$(python3 - <<'PY'
+          import os
+          import re
+
+          body = os.environ.get("COMMENT_BODY", "")
+          codes = re.findall(r"(?<!\d)\d{6}(?!\d)", body)
+
+          if len(codes) != 1:
+              raise SystemExit("Issue comment must contain exactly one 6-digit code.")
+
+          print(codes[0])
+          PY
+          )"
+
+          echo "::add-mask::$OTP"
+          echo "Apple verification code received."
+          echo "APPLE_2FA_CODE=$OTP" >> "$GITHUB_ENV"
+
+      - name: Install Fastlane
+        shell: bash
+        run: |
+          set -euo pipefail
+          gem install fastlane --no-document
+          fastlane --version
+
+      - name: Authenticate Apple ID with 2FA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import pty
+          import re
+          import select
+          import subprocess
+          import sys
+          import time
+
+          code = os.environ["APPLE_2FA_CODE"]
+          master, slave = pty.openpty()
+
+          env = os.environ.copy()
+          env["FASTLANE_ALLOW_PIPED_INPUT"] = "1"
+
+          process = subprocess.Popen(
+              ["fastlane", "spaceauth", "-u", env["FASTLANE_USER"]],
+              stdin=slave,
+              stdout=slave,
+              stderr=slave,
+              env=env,
+              close_fds=True
+          )
+          os.close(slave)
+
+          buffer = ""
+          code_sent = False
+          deadline = time.time() + 240
+
+          try:
+              while time.time() < deadline:
+                  ready, _, _ = select.select([master], [], [], 1)
+
+                  if ready:
+                      try:
+                          chunk = os.read(master, 4096).decode(
+                              "utf-8", errors="ignore"
+                          )
+                      except OSError:
+                          break
+
+                      buffer += chunk
+
+                      if (
+                          not code_sent
+                          and re.search(
+                              r"Please enter the 6 digit code",
+                              buffer,
+                              re.IGNORECASE
+                          )
+                      ):
+                          os.write(master, (code + "\n").encode())
+                          code_sent = True
+
+                  if process.poll() is not None:
+                      break
+
+              if process.poll() is None:
+                  process.kill()
+                  raise RuntimeError("Apple authentication timed out.")
+
+              if process.returncode != 0:
+                  raise RuntimeError("Fastlane Apple authentication failed.")
+
+              print("Apple authentication command completed.")
+              if not code_sent:
+                  print("No new 2FA prompt was needed.")
+
+          except Exception as error:
+              process.kill() if process.poll() is None else None
+              print(str(error), file=sys.stderr)
+              sys.exit(1)
+          finally:
+              os.close(master)
+          PY
+
+      - name: Prepare profile output
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p profiles
+
+      - name: Generate LOK Development Profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          fastlane sigh \
+            --development \
+            --force \
+            --skip_install \
+            --app_identifier "app.pig365.LOK" \
+            --username "$FASTLANE_USER" \
+            --output_path "profiles" \
+            --filename "app.pig365.LOK.mobileprovision"
+
+      - name: Generate LOKAdmin Development Profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          fastlane sigh \
+            --development \
+            --force \
+            --skip_install \
+            --app_identifier "app.pig365.LOKadmin" \
+            --username "$FASTLANE_USER" \
+            --output_path "profiles" \
+            --filename "app.pig365.LOKadmin.mobileprovision"
+
+      - name: Verify generated profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for file in \
+            profiles/app.pig365.LOK.mobileprovision \
+            profiles/app.pig365.LOKadmin.mobileprovision
+          do
+            test -s "$file"
+            security cms -D -i "$file" > /tmp/profile.plist
+
+            echo "Verified: $(basename "$file")"
+
+            /usr/libexec/PlistBuddy \
+              -c "Print UUID" /tmp/profile.plist
+
+            /usr/libexec/PlistBuddy \
+              -c "Print ExpirationDate" /tmp/profile.plist
+          done
+
+      - name: Upload Development Profiles
+        uses: actions/upload-artifact@v4
+        with:
+          name: LOK-Development-Profiles
+          path: profiles/*.mobileprovision
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Cleanup temporary authentication data
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$HOME"/.fastlane/spaceship/*/cookie
+          rm -f /tmp/profile.plist
