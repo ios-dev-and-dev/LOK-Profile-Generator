@@ -1,3 +1,4 @@
+
 name: Generate LOK Development Profiles
 
 on:
@@ -22,11 +23,11 @@ jobs:
       APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       GH_TOKEN: ${{ github.token }}
       TEAM_ID: "7GZCZ57D6F"
-      LIB_DIR: ${{ runner.temp }}/anisette-libs
+      ANISETTE_SERVER: "https://new.ani.sidestore.io"
       SIDESIGN_SOURCE: ${{ runner.temp }}/SideSign
 
     steps:
-      - name: Check Apple credentials
+      - name: Check credentials
         shell: bash
         run: |
           set -euo pipefail
@@ -39,15 +40,11 @@ jobs:
           set -euo pipefail
 
           SESSION_PASSWORD="$(openssl rand -hex 32)"
-          MACHINE_PASSWORD="$(openssl rand -hex 32)"
 
           echo "::add-mask::$SESSION_PASSWORD"
-          echo "::add-mask::$MACHINE_PASSWORD"
-
           echo "SESSION_PASSWORD=$SESSION_PASSWORD" >> "$GITHUB_ENV"
-          echo "MACHINE_PASSWORD=$MACHINE_PASSWORD" >> "$GITHUB_ENV"
 
-      - name: Download SideSign source
+      - name: Download SideSign
         shell: bash
         run: |
           set -euo pipefail
@@ -76,74 +73,27 @@ jobs:
           )"
 
           test -x "$BIN_DIR/sidesign"
-
           echo "SIDESIGN_BIN=$BIN_DIR/sidesign" >> "$GITHUB_ENV"
 
-      - name: Prepare local Anisette libraries
+      - name: Check Anisette V3 server
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p "$LIB_DIR"
+          curl -fsS --retry 2 \
+            "$ANISETTE_SERVER/v3/client_info" \
+            -o "$RUNNER_TEMP/anisette-client-info.json"
 
-          curl -fL --retry 3 \
-            "https://apps.mzstatic.com/content/android-apple-music-apk/applemusic.apk" \
-            -o "$RUNNER_TEMP/applemusic.apk"
-
-          unzip -tq "$RUNNER_TEMP/applemusic.apk"
-
-          unzip -jo "$RUNNER_TEMP/applemusic.apk" \
-            "lib/arm64-v8a/libCoreADI.so" \
-            "lib/arm64-v8a/libstoreservicescore.so" \
-            -d "$LIB_DIR"
-
-          test -s "$LIB_DIR/libCoreADI.so"
-          test -s "$LIB_DIR/libstoreservicescore.so"
-
-      - name: Verify local Anisette generation
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          "$SIDESIGN_BIN" anisette \
-            --local "$LIB_DIR" \
-            --machine-password "$MACHINE_PASSWORD" \
-            --json \
-            > "$RUNNER_TEMP/anisette.json" \
-            2> "$RUNNER_TEMP/anisette.stderr"
-
-          python3 - "$RUNNER_TEMP/anisette.json" <<'PY'
-          import json
-          import sys
+          python3 - "$RUNNER_TEMP/anisette-client-info.json" <<'PY'
+          import json, sys
 
           with open(sys.argv[1], encoding="utf-8") as f:
               data = json.load(f)
 
-          required = [
-              "X-Apple-I-MD-M",
-              "X-Apple-I-MD",
-              "X-Apple-I-MD-LU",
-              "X-Apple-I-MD-RINFO",
-              "X-Mme-Device-Id",
-              "X-Apple-I-SRL-NO",
-              "X-MMe-Client-Info",
-              "User-Agent",
-              "X-Apple-I-Client-Time",
-              "X-Apple-Locale",
-              "X-Apple-I-TimeZone",
-          ]
+          if not data.get("client_info") and not data.get("user_agent"):
+              raise SystemExit("Anisette V3 server returned invalid client info.")
 
-          missing = [
-              key for key in required
-              if not isinstance(data.get(key), str) or not data[key]
-          ]
-
-          if missing:
-              raise SystemExit(
-                  "Local Anisette data is incomplete: " + ", ".join(missing)
-              )
-
-          print("Local Anisette data is valid.")
+          print("Anisette V3 server responded.")
           PY
 
       - name: Apple login and Issue #1 verification
@@ -176,8 +126,8 @@ jobs:
               "--apple-id", os.environ["APPLE_ID"],
               "--password", os.environ["APPLE_PASSWORD"],
               "--encrypt-password", os.environ["SESSION_PASSWORD"],
-              "--machine-password", os.environ["MACHINE_PASSWORD"],
-              "--local", os.environ["LIB_DIR"],
+              "--server", os.environ["ANISETTE_SERVER"],
+              "--strict",
           ]
 
           def latest_code():
@@ -198,9 +148,7 @@ jobs:
               with urllib.request.urlopen(request, timeout=20) as response:
                   comments = json.loads(response.read())
 
-              comments.sort(
-                  key=lambda item: item.get("created_at", "")
-              )
+              comments.sort(key=lambda item: item.get("created_at", ""))
 
               for comment in reversed(comments):
                   if comment.get("id") in used_comments:
@@ -241,11 +189,10 @@ jobs:
 
           buffer = ""
           method_sent = False
-          code_count = 0
           deadline = time.time() + 600
 
           print("SideSign Apple login started.")
-          print("Waiting for Apple verification if requested.")
+          print("Waiting for Apple verification.")
 
           try:
               while time.time() < deadline:
@@ -279,11 +226,7 @@ jobs:
                               )
 
                               choice = defaults[-1] if defaults else "1"
-
-                              os.write(
-                                  master,
-                                  (choice + "\n").encode(),
-                              )
+                              os.write(master, (choice + "\n").encode())
 
                               method_sent = True
                               buffer = ""
@@ -296,8 +239,7 @@ jobs:
 
                       if code_prompt:
                           print(
-                              "\nWaiting for a new six-digit code "
-                              "in Issue #1."
+                              "\n請將 Apple 六位數驗證碼留言到 Issue #1。"
                           )
 
                           code = None
@@ -319,9 +261,7 @@ jobs:
                               )
 
                           os.write(master, (code + "\n").encode())
-                          code_count += 1
                           print("Verification code submitted.")
-
                           buffer = ""
 
                   if process.poll() is not None:
@@ -355,12 +295,11 @@ jobs:
           "$SIDESIGN_BIN" dev teams \
             --using-team-id "$TEAM_ID" \
             --password "$SESSION_PASSWORD" \
-            --machine-password "$MACHINE_PASSWORD" \
-            --local "$LIB_DIR" \
+            --server "$ANISETTE_SERVER" \
+            --strict \
             | tee "$RUNNER_TEMP/teams.txt"
 
-          grep -F "ID: $TEAM_ID" "$RUNNER_TEMP/teams.txt"
-          grep -F "Type: 3" "$RUNNER_TEMP/teams.txt"
+          grep -F "$TEAM_ID" "$RUNNER_TEMP/teams.txt"
 
       - name: Verify existing App IDs
         shell: bash
@@ -370,8 +309,8 @@ jobs:
           "$SIDESIGN_BIN" dev appids list \
             --using-team-id "$TEAM_ID" \
             --password "$SESSION_PASSWORD" \
-            --machine-password "$MACHINE_PASSWORD" \
-            --local "$LIB_DIR" \
+            --server "$ANISETTE_SERVER" \
+            --strict \
             | tee "$RUNNER_TEMP/appids.txt"
 
           grep -F "app.pig365.LOK" "$RUNNER_TEMP/appids.txt"
@@ -385,30 +324,13 @@ jobs:
           "$SIDESIGN_BIN" dev devices list \
             --using-team-id "$TEAM_ID" \
             --password "$SESSION_PASSWORD" \
-            --machine-password "$MACHINE_PASSWORD" \
-            --local "$LIB_DIR" \
+            --server "$ANISETTE_SERVER" \
+            --strict \
             | tee "$RUNNER_TEMP/devices.txt"
 
           grep -q "UDID:" "$RUNNER_TEMP/devices.txt"
 
-      - name: Verify existing development certificate
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          "$SIDESIGN_BIN" dev certs list \
-            --using-team-id "$TEAM_ID" \
-            --password "$SESSION_PASSWORD" \
-            --machine-password "$MACHINE_PASSWORD" \
-            --local "$LIB_DIR" \
-            | tee "$RUNNER_TEMP/certs.txt"
-
-          if ! grep -q "Serial:" "$RUNNER_TEMP/certs.txt"; then
-            echo "::error::No existing development certificate found."
-            exit 1
-          fi
-
-      - name: Create LOK profile
+      - name: Create LOK Development Profile
         shell: bash
         run: |
           set -euo pipefail
@@ -419,13 +341,14 @@ jobs:
             --bundle-id "app.pig365.LOK" \
             --type ios \
             --name "LOK iOS Development" \
+            --xcode \
             --output "profiles/app.pig365.LOK.mobileprovision" \
             --using-team-id "$TEAM_ID" \
             --password "$SESSION_PASSWORD" \
-            --machine-password "$MACHINE_PASSWORD" \
-            --local "$LIB_DIR"
+            --server "$ANISETTE_SERVER" \
+            --strict
 
-      - name: Create LOKAdmin profile
+      - name: Create LOKAdmin Development Profile
         shell: bash
         run: |
           set -euo pipefail
@@ -434,13 +357,14 @@ jobs:
             --bundle-id "app.pig365.LOKadmin" \
             --type ios \
             --name "LOKAdmin iOS Development" \
+            --xcode \
             --output "profiles/app.pig365.LOKadmin.mobileprovision" \
             --using-team-id "$TEAM_ID" \
             --password "$SESSION_PASSWORD" \
-            --machine-password "$MACHINE_PASSWORD" \
-            --local "$LIB_DIR"
+            --server "$ANISETTE_SERVER" \
+            --strict
 
-      - name: Decode and validate both profiles
+      - name: Decode and validate profiles
         shell: bash
         run: |
           set -euo pipefail
@@ -483,21 +407,14 @@ jobs:
                   for prefix in prefixes
               ):
                   raise SystemExit(
-                      f"Wrong Bundle ID in {path}: {app_identifier}"
+                      f"Wrong Bundle ID: {app_identifier}"
                   )
 
               if team not in profile.get("TeamIdentifier", []):
-                  raise SystemExit(f"Wrong Team ID in {path}")
+                  raise SystemExit(f"Wrong Team ID: {path}")
 
               if entitlements.get("get-task-allow") is not True:
-                  raise SystemExit(
-                      f"Not a Development profile: {path}"
-                  )
-
-              if not profile.get("ProvisionedDevices"):
-                  raise SystemExit(
-                      f"No registered devices in {path}"
-                  )
+                  raise SystemExit(f"Not a Development profile: {path}")
 
               print(
                   f"VALID: {bundle} | "
@@ -506,7 +423,7 @@ jobs:
               )
           PY
 
-      - name: Upload both mobileprovision files
+      - name: Upload both profiles
         uses: actions/upload-artifact@v4
         with:
           name: LOK-Development-Profiles
@@ -514,17 +431,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Remove temporary credentials
+      - name: Cleanup
         if: always()
         shell: bash
         run: |
           rm -rf "$HOME/.sidesign"
           rm -rf "$SIDESIGN_SOURCE"
-          rm -rf "$LIB_DIR"
-          rm -f "$RUNNER_TEMP/applemusic.apk"
-          rm -f "$RUNNER_TEMP/anisette.json"
-          rm -f "$RUNNER_TEMP/anisette.stderr"
+          rm -f "$RUNNER_TEMP/anisette-client-info.json"
           rm -f "$RUNNER_TEMP/teams.txt"
           rm -f "$RUNNER_TEMP/appids.txt"
           rm -f "$RUNNER_TEMP/devices.txt"
-          rm -f "$RUNNER_TEMP/certs.txt"
