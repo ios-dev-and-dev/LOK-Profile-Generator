@@ -33,20 +33,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           test -n "$APPLE_ID" || {
             echo "::error::Missing APPLE_ID secret"
             exit 1
           }
+
           test -n "$APPLE_PASSWORD" || {
             echo "::error::Missing APPLE_PASSWORD secret"
             exit 1
           }
+
+          gh --version
           echo "Apple credentials are configured."
 
       - name: Prepare temporary credentials
         shell: bash
         run: |
           set -euo pipefail
+
           echo "DEVICE_DATA_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
           echo "OTP_AFTER=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
@@ -98,7 +103,6 @@ jobs:
           import json
           import time
           import subprocess
-          import datetime
           import pexpect
 
           def get_otp(used):
@@ -156,7 +160,6 @@ jobs:
               "dev", "login",
               "--apple-id", os.environ["APPLE_ID"],
               "--password", os.environ["APPLE_PASSWORD"],
-              "--using-team-id", os.environ["TEAM_ID"],
               "--server", os.environ["ANI_SERVER"],
               "--machine-password", os.environ["DEVICE_DATA_PASSWORD"],
               "--machine-path", os.path.join(
@@ -202,6 +205,7 @@ jobs:
                           )
 
                       option = match.group(1) if match else "1"
+
                       print("Selecting Apple verification method.")
                       child.sendline(option)
 
@@ -252,30 +256,77 @@ jobs:
         run: |
           set -euo pipefail
 
-          "$SIDESIGN" dev teams \
-            --using-team-id "$TEAM_ID" \
-            --server "$ANI_SERVER" \
-            --machine-password "$DEVICE_DATA_PASSWORD" \
-            --machine-path "$RUNNER_TEMP/device.dat" \
-            --session "$RUNNER_TEMP/session.json"
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          sidesign = os.environ["SIDESIGN"]
+          session = os.path.join(
+              os.environ["RUNNER_TEMP"], "session.json"
+          )
+
+          result = subprocess.run(
+              [
+                  sidesign, "dev", "teams",
+                  "--server", os.environ["ANI_SERVER"],
+                  "--machine-password", os.environ["DEVICE_DATA_PASSWORD"],
+                  "--machine-path", os.path.join(
+                      os.environ["RUNNER_TEMP"], "device.dat"
+                  ),
+                  "--session", session
+              ],
+              capture_output=True,
+              text=True
+          )
+
+          print(result.stdout)
+
+          if result.returncode != 0:
+              print(result.stderr)
+              raise SystemExit("Could not retrieve Apple Developer Teams.")
+
+          matches = re.findall(
+              r"\(ID:\s*([A-Z0-9]+),\s*Type:",
+              result.stdout
+          )
+
+          if not matches:
+              raise SystemExit("No Developer Team was returned by Apple.")
+
+          expected = os.environ["TEAM_ID"]
+
+          if matches[0] != expected:
+              raise SystemExit(
+                  f"First Team is {matches[0]}, expected {expected}. "
+                  "Stopping to prevent creating profiles for the wrong Team."
+              )
+
+          print("Personal Team verified:", expected)
+          PY
+
+      - name: Prepare artifact directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
 
       - name: Create LOK Development Profile
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p artifacts
-
           "$SIDESIGN" dev profiles create \
             --bundle-id app.pig365.LOK \
             --type ios \
             --xcode \
             --output artifacts/LOK.mobileprovision \
-            --using-team-id "$TEAM_ID" \
             --server "$ANI_SERVER" \
             --machine-password "$DEVICE_DATA_PASSWORD" \
             --machine-path "$RUNNER_TEMP/device.dat" \
             --session "$RUNNER_TEMP/session.json"
+
+          test -s artifacts/LOK.mobileprovision
 
       - name: Create LOK Admin Development Profile
         shell: bash
@@ -287,11 +338,12 @@ jobs:
             --type ios \
             --xcode \
             --output artifacts/LOKadmin.mobileprovision \
-            --using-team-id "$TEAM_ID" \
             --server "$ANI_SERVER" \
             --machine-password "$DEVICE_DATA_PASSWORD" \
             --machine-path "$RUNNER_TEMP/device.dat" \
             --session "$RUNNER_TEMP/session.json"
+
+          test -s artifacts/LOKadmin.mobileprovision
 
       - name: Decode and validate profiles
         shell: bash
@@ -349,6 +401,6 @@ jobs:
           rm -f "$RUNNER_TEMP/session.json"
           rm -f "$RUNNER_TEMP/device.dat"
           rm -f "$RUNNER_TEMP/apple_login.py"
-          rm -f "$RUNNER_TEMP/venv"
+          rm -rf "$RUNNER_TEMP/venv"
           rm -f "$RUNNER_TEMP/LOK.plist"
           rm -f "$RUNNER_TEMP/LOKadmin.plist"
