@@ -1,5 +1,5 @@
 
-name: Generate LOK Development Profiles-v1.2
+name: Generate LOK Development Profiles-v1.3
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   generate:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 45
 
     env:
       APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -31,16 +31,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -n "$APPLE_ID" || {
-            echo "::error::Missing APPLE_ID secret"
-            exit 1
-          }
-          test -n "$APPLE_PASSWORD" || {
-            echo "::error::Missing APPLE_PASSWORD secret"
-            exit 1
-          }
+          test -n "$APPLE_ID" || { echo "::error::Missing APPLE_ID"; exit 1; }
+          test -n "$APPLE_PASSWORD" || { echo "::error::Missing APPLE_PASSWORD"; exit 1; }
           gh --version
-          echo "Apple credentials are configured."
+          echo "Apple credentials configured."
 
       - name: Prepare temporary credentials
         shell: bash
@@ -51,11 +45,10 @@ jobs:
           echo "DEVICE_DATA_PASSWORD=$DEVICE_PASSWORD" >> "$GITHUB_ENV"
           echo "OTP_AFTER=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
-      - name: Select a healthy Anisette server
+      - name: Select healthy Anisette server
         shell: bash
         run: |
           set -euo pipefail
-
           python3 - <<'PY'
           import json
           import urllib.request
@@ -70,47 +63,33 @@ jobs:
           selected = None
 
           for server in servers:
-              url = server + "/v3/client_info"
-              print("Checking:", url)
-
               try:
-                  request = urllib.request.Request(
-                      url,
+                  req = urllib.request.Request(
+                      server + "/v3/client_info",
                       headers={"User-Agent": "LOK-Profile-Generator"}
                   )
+                  with urllib.request.urlopen(req, timeout=15) as response:
+                      data = json.loads(response.read())
 
-                  with urllib.request.urlopen(request, timeout=15) as response:
-                      body = response.read()
-                      if response.status != 200:
-                          continue
-
-                  data = json.loads(body)
-
-                  if (
-                      isinstance(data, dict)
-                      and data.get("client_info")
-                      and data.get("user_agent")
-                  ):
+                  if isinstance(data, dict) and data.get("client_info") and data.get("user_agent"):
                       selected = server
-                      print("Selected Anisette server:", server)
+                      print("Selected Anisette:", server)
                       break
-
               except Exception as exc:
-                  print("Server unavailable:", type(exc).__name__, str(exc))
+                  print("Anisette unavailable:", server, type(exc).__name__)
 
           if not selected:
-              raise SystemExit("No healthy Anisette V3 server found.")
+              raise SystemExit("No healthy Anisette server found.")
 
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write("ANI_SERVER=" + selected + "\n")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("ANI_SERVER=" + selected + "\n")
           PY
 
       - name: Checkout SideSign
         shell: bash
         run: |
           set -euo pipefail
-          git clone https://github.com/SideStore/SideSign.git \
-            "$RUNNER_TEMP/SideSign"
+          git clone https://github.com/SideStore/SideSign.git "$RUNNER_TEMP/SideSign"
           cd "$RUNNER_TEMP/SideSign"
           git checkout 752d1ef602aa792a432ffa1e71646dc1ecf7363c
 
@@ -132,6 +111,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install pexpect
 
       - name: Login to Apple and receive 2FA
+        timeout-minutes: 22
         shell: bash
         run: |
           set -euo pipefail
@@ -161,6 +141,7 @@ jobs:
 
           def get_otp(used):
               deadline = time.time() + 600
+              print("2FA prompt detected. Waiting for OTP in Issue #1.")
 
               while time.time() < deadline:
                   try:
@@ -178,7 +159,7 @@ jobs:
                       comments = json.loads(result.stdout)
 
                       for comment in reversed(comments):
-                          if comment.get("user", {}).get("login", "") != os.environ["GH_ACTOR"]:
+                          if comment.get("user", {}).get("login") != os.environ["GH_ACTOR"]:
                               continue
 
                           if comment.get("created_at", "") < os.environ["OTP_AFTER"]:
@@ -189,22 +170,17 @@ jobs:
                               comment.get("body", "")
                           )
 
-                          if len(codes) != 1:
-                              continue
-
-                          code = codes[0]
-
-                          if code not in used:
-                              used.add(code)
-                              print("New OTP comment received.")
-                              return code
+                          if len(codes) == 1 and codes[0] not in used:
+                              used.add(codes[0])
+                              print("OTP comment received.")
+                              return codes[0]
 
                   except Exception as exc:
-                      print("Waiting for OTP:", str(exc))
+                      print("Issue polling error:", type(exc).__name__, str(exc))
 
-                  time.sleep(8)
+                  time.sleep(5)
 
-              raise RuntimeError("Timed out waiting for OTP.")
+              raise RuntimeError("OTP timeout: no valid code received.")
 
           command = [
               os.environ["SIDESIGN"],
@@ -213,25 +189,16 @@ jobs:
               "--password", os.environ["APPLE_PASSWORD"],
               "--server", os.environ["ANI_SERVER"],
               "--machine-password", os.environ["DEVICE_DATA_PASSWORD"],
-              "--machine-path", os.path.join(
-                  os.environ["RUNNER_TEMP"], "device.dat"
-              ),
-              "--session", os.path.join(
-                  os.environ["RUNNER_TEMP"], "session.json"
-              )
+              "--machine-path", os.path.join(os.environ["RUNNER_TEMP"], "device.dat"),
+              "--session", os.path.join(os.environ["RUNNER_TEMP"], "session.json")
           ]
 
-          session = os.path.join(
-              os.environ["RUNNER_TEMP"], "session.json"
-          )
-
+          session = os.path.join(os.environ["RUNNER_TEMP"], "session.json")
           used_codes = set()
+          retry_delays = [30, 60]
 
-          # Four attempts: wait 2, 5, then 10 minutes.
-          retry_delays = [120, 300, 600]
-
-          for attempt in range(4):
-              print(f"Apple login attempt {attempt + 1}/4")
+          for attempt in range(3):
+              print(f"Apple login attempt {attempt + 1}/3")
 
               try:
                   os.remove(session)
@@ -244,13 +211,12 @@ jobs:
                   command[0],
                   command[1:],
                   encoding="utf-8",
-                  timeout=60,
+                  timeout=30,
                   env=os.environ.copy()
               )
 
               child.logfile_read = Tee(sys.stdout, output)
-
-              deadline = time.time() + 900
+              deadline = time.time() + 180
               finished = False
 
               try:
@@ -263,25 +229,18 @@ jobs:
                               pexpect.EOF,
                               pexpect.TIMEOUT
                           ],
-                          timeout=60
+                          timeout=30
                       )
 
                       if index == 0:
                           menu = child.before
-
-                          match = re.search(
-                              r"\[(\d+)\]\s+Apple Devices", menu
-                          )
+                          match = re.search(r"\[(\d+)\]\s+Apple Devices", menu)
 
                           if not match:
-                              match = re.search(
-                                  r"\[(\d+)\].*\(Default\)", menu
-                              )
+                              match = re.search(r"\[(\d+)\].*\(Default\)", menu)
 
                           if not match:
-                              raise RuntimeError(
-                                  "Could not identify a safe Apple 2FA option."
-                              )
+                              raise RuntimeError("Cannot identify Apple 2FA option safely.")
 
                           child.sendline(match.group(1))
 
@@ -299,7 +258,7 @@ jobs:
                           continue
 
                   if not finished:
-                      print("Login process exceeded its 15-minute limit.")
+                      print("Apple login exceeded 3-minute limit.")
                       child.close(force=True)
                   else:
                       child.close()
@@ -314,31 +273,24 @@ jobs:
 
               login_output = output.getvalue()
 
-              # Retry only when the output explicitly identifies HTTP 503.
-              temporary_error = re.search(
+              if not re.search(
                   r"\b503\b|Service Temporarily Unavailable",
                   login_output,
                   re.IGNORECASE
-              )
-
-              if not temporary_error:
+              ):
                   raise RuntimeError(
-                      "Apple login failed without a confirmed HTTP 503. "
-                      "Do not automatically retry this error."
+                      "Apple login stopped without a confirmed HTTP 503. "
+                      "Inspect the login output above."
                   )
 
-              if attempt == 3:
+              if attempt == 2:
                   raise RuntimeError(
-                      "Apple login returned HTTP 503 after four attempts."
+                      "Apple authentication endpoint returned HTTP 503 "
+                      "three times. No OTP was requested."
                   )
 
               delay = retry_delays[attempt]
-
-              print(
-                  f"Apple returned HTTP 503. "
-                  f"Waiting {delay // 60} minute(s) before retry."
-              )
-
+              print(f"Apple HTTP 503. Retrying in {delay} seconds.")
               time.sleep(delay)
 
           raise RuntimeError("Apple login failed.")
@@ -356,20 +308,13 @@ jobs:
           import re
           import subprocess
 
-          sidesign = os.environ["SIDESIGN"]
-          session = os.path.join(
-              os.environ["RUNNER_TEMP"], "session.json"
-          )
-
           result = subprocess.run(
               [
-                  sidesign, "dev", "teams",
+                  os.environ["SIDESIGN"], "dev", "teams",
                   "--server", os.environ["ANI_SERVER"],
                   "--machine-password", os.environ["DEVICE_DATA_PASSWORD"],
-                  "--machine-path", os.path.join(
-                      os.environ["RUNNER_TEMP"], "device.dat"
-                  ),
-                  "--session", session
+                  "--machine-path", os.path.join(os.environ["RUNNER_TEMP"], "device.dat"),
+                  "--session", os.path.join(os.environ["RUNNER_TEMP"], "session.json")
               ],
               capture_output=True,
               text=True
@@ -379,25 +324,20 @@ jobs:
 
           if result.returncode != 0:
               print(result.stderr)
-              raise SystemExit("Could not retrieve Apple Developer Teams.")
+              raise SystemExit("Could not retrieve Developer Teams.")
 
-          matches = re.findall(
-              r"\(ID:\s*([A-Z0-9]+),\s*Type:",
-              result.stdout
-          )
+          matches = re.findall(r"\(ID:\s*([A-Z0-9]+),\s*Type:", result.stdout)
 
           if not matches:
-              raise SystemExit("No Developer Team was returned by Apple.")
+              raise SystemExit("No Developer Team returned.")
 
-          expected = os.environ["TEAM_ID"]
-
-          if matches[0] != expected:
+          if matches[0] != os.environ["TEAM_ID"]:
               raise SystemExit(
-                  f"First Team is {matches[0]}, expected {expected}. "
-                  "Stopping to prevent using the wrong Team."
+                  f"Wrong first Team: {matches[0]}. "
+                  f"Expected {os.environ['TEAM_ID']}."
               )
 
-          print("Personal Team verified:", expected)
+          print("Personal Team verified.")
           PY
 
       - name: Prepare artifact directory
