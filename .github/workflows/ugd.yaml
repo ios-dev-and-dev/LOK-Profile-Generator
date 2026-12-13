@@ -1,5 +1,5 @@
 
-name: Generate LOK Development Profiles-v1.3
+name: Generate LOK Development Profiles-v1.4
 
 on:
   workflow_dispatch:
@@ -110,7 +110,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install pexpect
 
-      - name: Login to Apple and receive 2FA
+      - name: Login to Apple and request phone call 2FA
         timeout-minutes: 22
         shell: bash
         run: |
@@ -141,7 +141,8 @@ jobs:
 
           def get_otp(used):
               deadline = time.time() + 600
-              print("2FA prompt detected. Waiting for OTP in Issue #1.")
+              print("Phone-call 2FA detected.")
+              print("Answer Apple's verification call and post its 6-digit code in Issue #1.")
 
               while time.time() < deadline:
                   try:
@@ -176,7 +177,7 @@ jobs:
                               return codes[0]
 
                   except Exception as exc:
-                      print("Issue polling error:", type(exc).__name__, str(exc))
+                      print("Issue polling error:", type(exc).__name__)
 
                   time.sleep(5)
 
@@ -223,8 +224,10 @@ jobs:
                   while time.time() < deadline:
                       index = child.expect(
                           [
-                              r"Select option \[1-\d+\]:",
+                              r"Select option \[\d+-\d+\]:",
+                              r"Enter 6-digit code from voice call",
                               r"Enter 6-digit verification code",
+                              r"Enter 6-digit code sent via SMS",
                               r"Press \[Enter\] to retry code entry",
                               pexpect.EOF,
                               pexpect.TIMEOUT
@@ -234,27 +237,32 @@ jobs:
 
                       if index == 0:
                           menu = child.before
-                          match = re.search(r"\[(\d+)\]\s+Apple Devices", menu)
+                          match = re.search(
+                              r"\[(\d+)\]\s+Phone Call",
+                              menu,
+                              re.IGNORECASE
+                          )
 
                           if not match:
-                              match = re.search(r"\[(\d+)\].*\(Default\)", menu)
+                              raise RuntimeError(
+                                  "Apple did not offer a Phone Call option. "
+                                  "Cannot safely continue with another 2FA method."
+                              )
 
-                          if not match:
-                              raise RuntimeError("Cannot identify Apple 2FA option safely.")
-
+                          print("Selecting Apple's Phone Call verification.")
                           child.sendline(match.group(1))
 
-                      elif index == 1:
+                      elif index in (1, 2, 3):
                           child.sendline(get_otp(used_codes))
 
-                      elif index == 2:
+                      elif index == 4:
                           child.sendline("")
 
-                      elif index == 3:
+                      elif index == 5:
                           finished = True
                           break
 
-                      elif index == 4:
+                      elif index == 6:
                           continue
 
                   if not finished:
@@ -286,7 +294,7 @@ jobs:
               if attempt == 2:
                   raise RuntimeError(
                       "Apple authentication endpoint returned HTTP 503 "
-                      "three times. No OTP was requested."
+                      "three times. No phone call or OTP was requested."
                   )
 
               delay = retry_delays[attempt]
