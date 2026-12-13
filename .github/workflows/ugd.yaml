@@ -1,22 +1,16 @@
-
-name: Generate LOK Development Profiles-v1.5
-
+name: Generate LOK Development Profiles-v1.6
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
   issues: read
-
 concurrency:
   group: lok-development-profiles
   cancel-in-progress: false
-
 jobs:
   generate:
     runs-on: macos-15
-    timeout-minutes: 45
-
+    timeout-minutes: 50
     env:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -25,7 +19,6 @@ jobs:
       GH_ACTOR: ${{ github.actor }}
       TEAM_ID: "7GZCZ57D6F"
       OTP_ISSUE: "1"
-
     steps:
       - name: Check credentials
         shell: bash
@@ -35,7 +28,6 @@ jobs:
           test -n "$APPLE_PASSWORD" || { echo "::error::Missing APPLE_PASSWORD"; exit 1; }
           gh --version
           echo "Apple credentials configured."
-
       - name: Prepare temporary credentials
         shell: bash
         run: |
@@ -44,7 +36,6 @@ jobs:
           echo "::add-mask::$DEVICE_PASSWORD"
           echo "DEVICE_DATA_PASSWORD=$DEVICE_PASSWORD" >> "$GITHUB_ENV"
           echo "OTP_AFTER=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-
       - name: Select healthy Anisette server
         shell: bash
         run: |
@@ -53,15 +44,12 @@ jobs:
           import json
           import urllib.request
           import os
-
           servers = [
               "https://mac-ani.jkcoxson.com",
               "https://new.ani.sidestore.io",
               "https://ani.sidestore.io",
           ]
-
           selected = None
-
           for server in servers:
               try:
                   req = urllib.request.Request(
@@ -70,7 +58,6 @@ jobs:
                   )
                   with urllib.request.urlopen(req, timeout=15) as response:
                       data = json.loads(response.read())
-
                   if (
                       isinstance(data, dict)
                       and data.get("client_info")
@@ -81,14 +68,11 @@ jobs:
                       break
               except Exception as exc:
                   print("Anisette unavailable:", server, type(exc).__name__)
-
           if not selected:
               raise SystemExit("No healthy Anisette server found.")
-
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write("ANI_SERVER=" + selected + "\n")
           PY
-
       - name: Checkout SideSign
         shell: bash
         run: |
@@ -96,7 +80,6 @@ jobs:
           git clone https://github.com/SideStore/SideSign.git "$RUNNER_TEMP/SideSign"
           cd "$RUNNER_TEMP/SideSign"
           git checkout 752d1ef602aa792a432ffa1e71646dc1ecf7363c
-
       - name: Build SideSign
         working-directory: ${{ runner.temp }}/SideSign
         shell: bash
@@ -106,20 +89,17 @@ jobs:
           swift build --configuration release --product sidesign
           test -x .build/release/sidesign
           echo "SIDESIGN=$RUNNER_TEMP/SideSign/.build/release/sidesign" >> "$GITHUB_ENV"
-
       - name: Install OTP automation
         shell: bash
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install pexpect
-
       - name: Apple login with Phone Call only
-        timeout-minutes: 30
+        timeout-minutes: 40
         shell: bash
         run: |
           set -euo pipefail
-
           cat > "$RUNNER_TEMP/apple_login.py" <<'PY'
           import os
           import re
@@ -129,27 +109,21 @@ jobs:
           import subprocess
           import pexpect
           import io
-          import getpass
-
           class Tee:
               def __init__(self, *streams):
                   self.streams = streams
-
               def write(self, data):
                   for stream in self.streams:
                       stream.write(data)
                       stream.flush()
-
               def flush(self):
                   for stream in self.streams:
                       stream.flush()
-
           def get_voice_otp(used):
               deadline = time.time() + 600
               print("Phone-call verification requested.")
               print("Answer Apple's phone call.")
               print("Post exactly one 6-digit code in Issue #1.")
-
               while time.time() < deadline:
                   try:
                       result = subprocess.run(
@@ -162,33 +136,24 @@ jobs:
                           text=True,
                           check=True
                       )
-
                       comments = json.loads(result.stdout)
-
                       for comment in reversed(comments):
                           if comment.get("user", {}).get("login") != os.environ["GH_ACTOR"]:
                               continue
-
                           if comment.get("created_at", "") < os.environ["OTP_AFTER"]:
                               continue
-
                           codes = re.findall(
                               r"(?<!\d)\d{6}(?!\d)",
                               comment.get("body", "")
                           )
-
                           if len(codes) == 1 and codes[0] not in used:
                               used.add(codes[0])
                               print("Voice verification code received.")
                               return codes[0]
-
                   except Exception as exc:
                       print("Issue polling error:", type(exc).__name__)
-
                   time.sleep(5)
-
               raise RuntimeError("Phone-call OTP timeout.")
-
           command = [
               os.environ["SIDESIGN"],
               "dev", "login",
@@ -197,25 +162,19 @@ jobs:
               "--server", os.environ["ANI_SERVER"],
               "--machine-password", os.environ["DEVICE_DATA_PASSWORD"],
               "--machine-path", os.path.join(os.environ["RUNNER_TEMP"], "device.dat"),
+              "--encrypt-password", os.environ["DEVICE_DATA_PASSWORD"],
               "--session", os.path.join(os.environ["RUNNER_TEMP"], "session.json")
           ]
-
           session = os.path.join(os.environ["RUNNER_TEMP"], "session.json")
           used_codes = set()
-
-          # Longer retry schedule for temporary Apple HTTP 503 responses.
           retry_delays = [60, 120, 180, 300, 300]
-
           for attempt in range(6):
               print(f"Apple login attempt {attempt + 1}/6")
-
               try:
                   os.remove(session)
               except FileNotFoundError:
                   pass
-
               output = io.StringIO()
-
               child = pexpect.spawn(
                   command[0],
                   command[1:],
@@ -223,13 +182,13 @@ jobs:
                   timeout=30,
                   env=os.environ.copy()
               )
-
+              # Prevent PTY from echoing passwords or verification codes.
+              child.setecho(False)
               child.logfile_read = Tee(sys.stdout, output)
               deadline = time.time() + 180
               finished = False
               phone_selected = False
               voice_code_submitted = False
-
               try:
                   while time.time() < deadline:
                       index = child.expect(
@@ -246,80 +205,63 @@ jobs:
                           ],
                           timeout=30
                       )
-
                       if index == 0:
                           menu = child.before
-
-                          # Remove ANSI terminal color sequences.
                           menu = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", menu)
-
                           match = re.search(
                               r"\[\s*(\d+)\s*\]\s*Phone Call",
                               menu,
                               re.IGNORECASE
                           )
-
                           if not match:
                               raise RuntimeError(
                                   "Phone Call option was not offered. "
                                   "Stopping without using SMS or device verification."
                               )
-
                           if phone_selected:
                               raise RuntimeError("Unexpected repeated 2FA menu.")
-
                           print("Selecting Phone Call verification.")
                           child.sendline(match.group(1))
                           phone_selected = True
-
                       elif index == 1:
                           if not phone_selected:
                               raise RuntimeError(
                                   "Voice code prompt appeared before Phone Call selection."
                               )
-
                           if voice_code_submitted:
                               raise RuntimeError("Unexpected repeated voice OTP prompt.")
-
                           code = get_voice_otp(used_codes)
                           child.sendline(code)
                           voice_code_submitted = True
-
+                          # Allow time for Apple to finish login after OTP submission.
+                          deadline = time.time() + 120
                       elif index in (2, 3, 5, 6):
                           raise RuntimeError(
                               "Apple requested a non-phone verification method. "
                               "Stopped without submitting a code."
                           )
-
                       elif index == 4:
                           raise RuntimeError(
                               "Apple requested another verification attempt. "
                               "Stopping to avoid unintended code submission."
                           )
-
                       elif index == 7:
                           finished = True
                           break
-
                       elif index == 8:
                           continue
-
                   if not finished:
-                      print("Apple login exceeded 3-minute attempt limit.")
+                      print("Apple login exceeded the attempt time limit.")
                       child.close(force=True)
                   else:
                       child.close()
-
               except Exception:
                   child.close(force=True)
                   raise
-
               if child.exitstatus == 0 and os.path.isfile(session):
                   print("Apple login session created.")
                   sys.exit(0)
-
               login_output = output.getvalue()
-
               if not re.search(
                   r"\b503\b|Service Temporarily Unavailable",
                   login_output,
@@ -329,73 +271,47 @@ jobs:
                       "Apple login stopped without a confirmed HTTP 503. "
                       "No automatic retry will be attempted."
                   )
-
               if attempt == 5:
                   raise RuntimeError(
                       "Apple authentication endpoint returned HTTP 503 "
                       "six times. No profile was created."
                   )
-
               delay = retry_delays[attempt]
               print(f"Apple HTTP 503. Retrying in {delay} seconds.")
               time.sleep(delay)
-
           raise RuntimeError("Apple login failed.")
           PY
-
           "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/apple_login.py"
-
       - name: Verify Personal Team
         shell: bash
         run: |
           set -euo pipefail
-
+          "$SIDESIGN" dev teams \
+            --using-team-id "$TEAM_ID" \
+            --password "$DEVICE_DATA_PASSWORD" \
+            --server "$ANI_SERVER" \
+            --strict \
+            --machine-password "$DEVICE_DATA_PASSWORD" \
+            --machine-path "$RUNNER_TEMP/device.dat" \
+            --session "$RUNNER_TEMP/session.json" \
+            | tee "$RUNNER_TEMP/teams.txt"
           python3 - <<'PY'
           import os
           import re
-          import subprocess
-
-          result = subprocess.run(
-              [
-                  os.environ["SIDESIGN"], "dev", "teams",
-                  "--server", os.environ["ANI_SERVER"],
-                  "--machine-password", os.environ["DEVICE_DATA_PASSWORD"],
-                  "--machine-path", os.path.join(os.environ["RUNNER_TEMP"], "device.dat"),
-                  "--session", os.path.join(os.environ["RUNNER_TEMP"], "session.json")
-              ],
-              capture_output=True,
-              text=True
-          )
-
-          print(result.stdout)
-
-          if result.returncode != 0:
-              print(result.stderr)
-              raise SystemExit("Could not retrieve Developer Teams.")
-
-          matches = re.findall(
-              r"\(ID:\s*([A-Z0-9]+),\s*Type:",
-              result.stdout
-          )
-
-          if not matches:
-              raise SystemExit("No Developer Team returned.")
-
-          if matches[0] != os.environ["TEAM_ID"]:
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "teams.txt")) as f:
+              output = f.read()
+          matches = re.findall(r"\(ID:\s*([A-Z0-9]+),\s*Type:", output)
+          if os.environ["TEAM_ID"] not in matches:
               raise SystemExit(
-                  f"Wrong first Team: {matches[0]}. "
-                  f"Expected {os.environ['TEAM_ID']}."
+                  "Expected Personal Team was not returned by SideSign."
               )
-
           print("Personal Team verified.")
           PY
-
       - name: Prepare artifact directory
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p artifacts
-
       - name: Create LOK Development Profile
         shell: bash
         run: |
@@ -405,12 +321,14 @@ jobs:
             --type ios \
             --xcode \
             --output artifacts/LOK.mobileprovision \
+            --using-team-id "$TEAM_ID" \
+            --password "$DEVICE_DATA_PASSWORD" \
             --server "$ANI_SERVER" \
+            --strict \
             --machine-password "$DEVICE_DATA_PASSWORD" \
             --machine-path "$RUNNER_TEMP/device.dat" \
             --session "$RUNNER_TEMP/session.json"
           test -s artifacts/LOK.mobileprovision
-
       - name: Create LOK Admin Development Profile
         shell: bash
         run: |
@@ -420,47 +338,58 @@ jobs:
             --type ios \
             --xcode \
             --output artifacts/LOKadmin.mobileprovision \
+            --using-team-id "$TEAM_ID" \
+            --password "$DEVICE_DATA_PASSWORD" \
             --server "$ANI_SERVER" \
+            --strict \
             --machine-password "$DEVICE_DATA_PASSWORD" \
             --machine-path "$RUNNER_TEMP/device.dat" \
             --session "$RUNNER_TEMP/session.json"
           test -s artifacts/LOKadmin.mobileprovision
-
       - name: Decode and validate profiles
         shell: bash
         run: |
           set -euo pipefail
-
-          for bundle in LOK LOKadmin; do
-            profile="artifacts/${bundle}.mobileprovision"
-            decoded="$RUNNER_TEMP/${bundle}.plist"
-
-            test -s "$profile"
-            security cms -D -i "$profile" -o "$decoded"
-
-            actual=$(
-              /usr/libexec/PlistBuddy \
-                -c "Print :Entitlements:application-identifier" \
-                "$decoded"
-            )
-
-            expected="$TEAM_ID.app.pig365.${bundle}"
-
-            if [ "$actual" != "$expected" ]; then
-              echo "::error::Bundle ID mismatch for $bundle"
-              echo "Expected: $expected"
-              echo "Actual: $actual"
-              exit 1
-            fi
-
-            uuid=$(
-              /usr/libexec/PlistBuddy \
-                -c "Print :UUID" "$decoded"
-            )
-
-            echo "$bundle profile validated: $uuid"
-          done
-
+          python3 - <<'PY'
+          import os
+          import plistlib
+          import subprocess
+          team_id = os.environ["TEAM_ID"]
+          profiles = {
+              "LOK": "app.pig365.LOK",
+              "LOKadmin": "app.pig365.LOKadmin",
+          }
+          for name, bundle_id in profiles.items():
+              path = f"artifacts/{name}.mobileprovision"
+              if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                  raise SystemExit(f"Missing profile: {path}")
+              decoded = subprocess.run(
+                  ["security", "cms", "-D", "-i", path],
+                  capture_output=True,
+                  check=True
+              ).stdout
+              profile = plistlib.loads(decoded)
+              entitlements = profile.get("Entitlements", {})
+              expected_app_id = f"{team_id}.{bundle_id}"
+              actual_app_id = entitlements.get("application-identifier")
+              actual_team_id = entitlements.get("com.apple.developer.team-identifier")
+              get_task_allow = entitlements.get("get-task-allow")
+              if actual_app_id != expected_app_id:
+                  raise SystemExit(
+                      f"{name}: application-identifier mismatch: {actual_app_id}"
+                  )
+              if actual_team_id != team_id:
+                  raise SystemExit(
+                      f"{name}: Team ID mismatch: {actual_team_id}"
+                  )
+              if get_task_allow is not True:
+                  raise SystemExit(
+                      f"{name}: profile is not a Development profile."
+                  )
+              print(f"{name}: decoded and validated.")
+              print("Profile UUID:", profile.get("UUID"))
+          print("Both Development profiles passed validation.")
+          PY
       - name: Upload Development Profiles
         uses: actions/upload-artifact@v4
         with:
@@ -470,7 +399,6 @@ jobs:
             artifacts/LOKadmin.mobileprovision
           if-no-files-found: error
           retention-days: 3
-
       - name: Cleanup temporary credentials
         if: always()
         shell: bash
@@ -482,3 +410,4 @@ jobs:
           rm -rf "$RUNNER_TEMP/venv"
           rm -f "$RUNNER_TEMP/LOK.plist"
           rm -f "$RUNNER_TEMP/LOKadmin.plist"
+          rm -f "$RUNNER_TEMP/teams.txt"
