@@ -1,5 +1,5 @@
 
-name: Generate LOK Development Profiles-v1.4
+name: Generate LOK Development Profiles-v1.5
 
 on:
   workflow_dispatch:
@@ -71,7 +71,11 @@ jobs:
                   with urllib.request.urlopen(req, timeout=15) as response:
                       data = json.loads(response.read())
 
-                  if isinstance(data, dict) and data.get("client_info") and data.get("user_agent"):
+                  if (
+                      isinstance(data, dict)
+                      and data.get("client_info")
+                      and data.get("user_agent")
+                  ):
                       selected = server
                       print("Selected Anisette:", server)
                       break
@@ -110,8 +114,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install pexpect
 
-      - name: Login to Apple and request phone call 2FA
-        timeout-minutes: 22
+      - name: Apple login with Phone Call only
+        timeout-minutes: 30
         shell: bash
         run: |
           set -euo pipefail
@@ -125,6 +129,7 @@ jobs:
           import subprocess
           import pexpect
           import io
+          import getpass
 
           class Tee:
               def __init__(self, *streams):
@@ -139,10 +144,11 @@ jobs:
                   for stream in self.streams:
                       stream.flush()
 
-          def get_otp(used):
+          def get_voice_otp(used):
               deadline = time.time() + 600
-              print("Phone-call 2FA detected.")
-              print("Answer Apple's verification call and post its 6-digit code in Issue #1.")
+              print("Phone-call verification requested.")
+              print("Answer Apple's phone call.")
+              print("Post exactly one 6-digit code in Issue #1.")
 
               while time.time() < deadline:
                   try:
@@ -173,7 +179,7 @@ jobs:
 
                           if len(codes) == 1 and codes[0] not in used:
                               used.add(codes[0])
-                              print("OTP comment received.")
+                              print("Voice verification code received.")
                               return codes[0]
 
                   except Exception as exc:
@@ -181,7 +187,7 @@ jobs:
 
                   time.sleep(5)
 
-              raise RuntimeError("OTP timeout: no valid code received.")
+              raise RuntimeError("Phone-call OTP timeout.")
 
           command = [
               os.environ["SIDESIGN"],
@@ -196,10 +202,12 @@ jobs:
 
           session = os.path.join(os.environ["RUNNER_TEMP"], "session.json")
           used_codes = set()
-          retry_delays = [30, 60]
 
-          for attempt in range(3):
-              print(f"Apple login attempt {attempt + 1}/3")
+          # Longer retry schedule for temporary Apple HTTP 503 responses.
+          retry_delays = [60, 120, 180, 300, 300]
+
+          for attempt in range(6):
+              print(f"Apple login attempt {attempt + 1}/6")
 
               try:
                   os.remove(session)
@@ -219,6 +227,8 @@ jobs:
               child.logfile_read = Tee(sys.stdout, output)
               deadline = time.time() + 180
               finished = False
+              phone_selected = False
+              voice_code_submitted = False
 
               try:
                   while time.time() < deadline:
@@ -229,6 +239,8 @@ jobs:
                               r"Enter 6-digit verification code",
                               r"Enter 6-digit code sent via SMS",
                               r"Press \[Enter\] to retry code entry",
+                              r"trusted device",
+                              r"verification code.*device",
                               pexpect.EOF,
                               pexpect.TIMEOUT
                           ],
@@ -237,36 +249,63 @@ jobs:
 
                       if index == 0:
                           menu = child.before
+
+                          # Remove ANSI terminal color sequences.
+                          menu = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", menu)
+
                           match = re.search(
-                              r"\[(\d+)\]\s+Phone Call",
+                              r"\[\s*(\d+)\s*\]\s*Phone Call",
                               menu,
                               re.IGNORECASE
                           )
 
                           if not match:
                               raise RuntimeError(
-                                  "Apple did not offer a Phone Call option. "
-                                  "Cannot safely continue with another 2FA method."
+                                  "Phone Call option was not offered. "
+                                  "Stopping without using SMS or device verification."
                               )
 
-                          print("Selecting Apple's Phone Call verification.")
-                          child.sendline(match.group(1))
+                          if phone_selected:
+                              raise RuntimeError("Unexpected repeated 2FA menu.")
 
-                      elif index in (1, 2, 3):
-                          child.sendline(get_otp(used_codes))
+                          print("Selecting Phone Call verification.")
+                          child.sendline(match.group(1))
+                          phone_selected = True
+
+                      elif index == 1:
+                          if not phone_selected:
+                              raise RuntimeError(
+                                  "Voice code prompt appeared before Phone Call selection."
+                              )
+
+                          if voice_code_submitted:
+                              raise RuntimeError("Unexpected repeated voice OTP prompt.")
+
+                          code = get_voice_otp(used_codes)
+                          child.sendline(code)
+                          voice_code_submitted = True
+
+                      elif index in (2, 3, 5, 6):
+                          raise RuntimeError(
+                              "Apple requested a non-phone verification method. "
+                              "Stopped without submitting a code."
+                          )
 
                       elif index == 4:
-                          child.sendline("")
+                          raise RuntimeError(
+                              "Apple requested another verification attempt. "
+                              "Stopping to avoid unintended code submission."
+                          )
 
-                      elif index == 5:
+                      elif index == 7:
                           finished = True
                           break
 
-                      elif index == 6:
+                      elif index == 8:
                           continue
 
                   if not finished:
-                      print("Apple login exceeded 3-minute limit.")
+                      print("Apple login exceeded 3-minute attempt limit.")
                       child.close(force=True)
                   else:
                       child.close()
@@ -288,13 +327,13 @@ jobs:
               ):
                   raise RuntimeError(
                       "Apple login stopped without a confirmed HTTP 503. "
-                      "Inspect the login output above."
+                      "No automatic retry will be attempted."
                   )
 
-              if attempt == 2:
+              if attempt == 5:
                   raise RuntimeError(
                       "Apple authentication endpoint returned HTTP 503 "
-                      "three times. No phone call or OTP was requested."
+                      "six times. No profile was created."
                   )
 
               delay = retry_delays[attempt]
@@ -334,7 +373,10 @@ jobs:
               print(result.stderr)
               raise SystemExit("Could not retrieve Developer Teams.")
 
-          matches = re.findall(r"\(ID:\s*([A-Z0-9]+),\s*Type:", result.stdout)
+          matches = re.findall(
+              r"\(ID:\s*([A-Z0-9]+),\s*Type:",
+              result.stdout
+          )
 
           if not matches:
               raise SystemExit("No Developer Team returned.")
