@@ -1,84 +1,252 @@
-name: Generate LOK Development Profiles
+name: Generate LOK Profiles - Cook
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
+  issues: read
+
+concurrency:
+  group: lok-profile-generator
+  cancel-in-progress: false
+
 jobs:
-  generate-profiles:
-    name: Generate LOK and LOKAdmin Profiles
+  generate:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
+
     env:
-      FASTLANE_USER: ${{ secrets.APPLE_ID }}
-      FASTLANE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
-      FASTLANE_SKIP_UPDATE_CHECK: "1"
-      FASTLANE_HIDE_CHANGELOG: "1"
-      LANG: en_US.UTF-8
-      LC_ALL: en_US.UTF-8
+      COOK_APPLEID_EMAIL: ${{ secrets.APPLE_ID }}
+      COOK_APPLEID_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+
     steps:
-      - name: Check required secrets
-        shell: bash
+      - name: Check secrets
         run: |
-          set -euo pipefail
-          for name in FASTLANE_USER FASTLANE_PASSWORD FASTLANE_SESSION; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "::error::Missing required value: $name"
-              exit 1
-            fi
-          done
-          echo "Required Apple secrets are present."
-      - name: Install Fastlane
+          test -n "$COOK_APPLEID_EMAIL"
+          test -n "$COOK_APPLEID_PASSWORD"
+
+      - name: Download Cook
         run: |
-          set -euo pipefail
-          gem install fastlane --no-document
-          fastlane --version
-      - name: Prepare output directory
+          mkdir -p "$RUNNER_TEMP/cook"
+          curl -fL --retry 3 \
+            https://github.com/n3d1117/cook/releases/download/v1.1/cook.zip \
+            -o "$RUNNER_TEMP/cook.zip"
+          ditto -x -k "$RUNNER_TEMP/cook.zip" "$RUNNER_TEMP/cook"
+
+          COOK_BIN="$(find "$RUNNER_TEMP/cook" -type f -name cook | head -1)"
+          PLUGIN="$(find "$RUNNER_TEMP/cook" -type d \
+            -name CookMailPlugin.mailbundle | head -1)"
+
+          test -n "$COOK_BIN"
+          test -n "$PLUGIN"
+          test -x "$COOK_BIN"
+
+          echo "COOK_BIN=$COOK_BIN" >> "$GITHUB_ENV"
+          echo "PLUGIN=$PLUGIN" >> "$GITHUB_ENV"
+
+      - name: Install Cook Mail plugin
+        run: |
+          sudo codesign -f -s - "$PLUGIN"
+          sudo mkdir -p /Library/Mail/Bundles
+          sudo cp -R "$PLUGIN" \
+            /Library/Mail/Bundles/CookMailPlugin.mailbundle
+          sudo defaults write \
+            /Library/Preferences/com.apple.mail \
+            EnableBundles 1
+          defaults write com.apple.mail EnableBundles -bool true || true
+          open -a Mail
+          sleep 10
+
+      - name: Prepare profiles
         run: mkdir -p profiles
-      - name: Generate LOK Development Profile
-        shell: bash
+
+      # LOK: request Apple 2FA challenge
+      - name: Request LOK verification
+        run: |
+          set +e
+          "$COOK_BIN" \
+            --appleId "$COOK_APPLEID_EMAIL" \
+            --password "$COOK_APPLEID_PASSWORD" \
+            update_profile \
+            --bundle-id app.pig365.LOK \
+            --output-profile "$RUNNER_TEMP/challenge.mobileprovision" \
+            > "$RUNNER_TEMP/challenge.log" 2>&1
+          set -e
+
+          if ! grep -Eqi 'missing2FACode|missing 2fa|two.factor' \
+            "$RUNNER_TEMP/challenge.log"; then
+            echo "::error::Cook did not reach its 2FA handler."
+            tail -40 "$RUNNER_TEMP/challenge.log"
+            exit 1
+          fi
+
+      - name: Record LOK comment baseline
+        id: lokbase
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const c = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: 1
+              }
+            );
+            core.setOutput(
+              "id",
+              String(c.reduce((m, x) => Math.max(m, x.id), 0))
+            );
+
+      - name: Wait for LOK code in Issue #1
+        id: lokcode
+        uses: actions/github-script@v7
+        env:
+          BASELINE: ${{ steps.lokbase.outputs.id }}
+        with:
+          script: |
+            for (let i = 0; i < 60; i++) {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: 1
+                }
+              );
+
+              const item = comments.find(x =>
+                x.id > Number(process.env.BASELINE) &&
+                x.author_association === "OWNER" &&
+                /^\d{6}$/.test((x.body || "").trim())
+              );
+
+              if (item) {
+                const code = item.body.trim();
+                core.setSecret(code);
+                core.setOutput("code", code);
+                return;
+              }
+
+              await new Promise(r => setTimeout(r, 15000));
+            }
+            core.setFailed("No LOK verification code received.");
+
+      - name: Generate LOK.mobileprovision
+        env:
+          CODE: ${{ steps.lokcode.outputs.code }}
         run: |
           set -euo pipefail
-          fastlane sigh \
-            --development \
-            --force \
-            --skip_install \
-            --app_identifier "app.pig365.LOK" \
-            --username "$FASTLANE_USER" \
-            --output_path "profiles" \
-            --filename "app.pig365.LOK.mobileprovision"
-      - name: Generate LOKAdmin Development Profile
-        shell: bash
+          "$COOK_BIN" \
+            --appleId "$COOK_APPLEID_EMAIL" \
+            --password "$COOK_APPLEID_PASSWORD" \
+            --2fa-code "$CODE" \
+            update_profile \
+            --bundle-id app.pig365.LOK \
+            --output-profile profiles/LOK.mobileprovision
+
+      # LOKadmin: request a fresh Apple 2FA challenge
+      - name: Request LOKadmin verification
+        run: |
+          set +e
+          "$COOK_BIN" \
+            --appleId "$COOK_APPLEID_EMAIL" \
+            --password "$COOK_APPLEID_PASSWORD" \
+            update_profile \
+            --bundle-id app.pig365.LOKadmin \
+            --output-profile "$RUNNER_TEMP/admin-challenge.mobileprovision" \
+            > "$RUNNER_TEMP/admin-challenge.log" 2>&1
+          set -e
+
+          if ! grep -Eqi 'missing2FACode|missing 2fa|two.factor' \
+            "$RUNNER_TEMP/admin-challenge.log"; then
+            echo "::error::Cook did not reach its 2FA handler."
+            tail -40 "$RUNNER_TEMP/admin-challenge.log"
+            exit 1
+          fi
+
+      - name: Record LOKadmin comment baseline
+        id: adminbase
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const c = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: 1
+              }
+            );
+            core.setOutput(
+              "id",
+              String(c.reduce((m, x) => Math.max(m, x.id), 0))
+            );
+
+      - name: Wait for LOKadmin code in Issue #1
+        id: admincode
+        uses: actions/github-script@v7
+        env:
+          BASELINE: ${{ steps.adminbase.outputs.id }}
+        with:
+          script: |
+            for (let i = 0; i < 60; i++) {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: 1
+                }
+              );
+
+              const item = comments.find(x =>
+                x.id > Number(process.env.BASELINE) &&
+                x.author_association === "OWNER" &&
+                /^\d{6}$/.test((x.body || "").trim())
+              );
+
+              if (item) {
+                const code = item.body.trim();
+                core.setSecret(code);
+                core.setOutput("code", code);
+                return;
+              }
+
+              await new Promise(r => setTimeout(r, 15000));
+            }
+            core.setFailed("No LOKadmin verification code received.");
+
+      - name: Generate LOKadmin.mobileprovision
+        env:
+          CODE: ${{ steps.admincode.outputs.code }}
         run: |
           set -euo pipefail
-          fastlane sigh \
-            --development \
-            --force \
-            --skip_install \
-            --app_identifier "app.pig365.LOKadmin" \
-            --username "$FASTLANE_USER" \
-            --output_path "profiles" \
-            --filename "app.pig365.LOKadmin.mobileprovision"
+          "$COOK_BIN" \
+            --appleId "$COOK_APPLEID_EMAIL" \
+            --password "$COOK_APPLEID_PASSWORD" \
+            --2fa-code "$CODE" \
+            update_profile \
+            --bundle-id app.pig365.LOKadmin \
+            --output-profile profiles/LOKadmin.mobileprovision
+
       - name: Verify profiles
-        shell: bash
         run: |
           set -euo pipefail
-          for file in \
-            profiles/app.pig365.LOK.mobileprovision \
-            profiles/app.pig365.LOKadmin.mobileprovision
-          do
-            test -s "$file"
-            security cms -D -i "$file" > /tmp/profile.plist
-            echo "Verified: $(basename "$file")"
+          for f in profiles/*.mobileprovision; do
+            test -s "$f"
+            security cms -D -i "$f" \
+              -o "$RUNNER_TEMP/profile.plist"
             /usr/libexec/PlistBuddy \
-              -c "Print UUID" /tmp/profile.plist
-            /usr/libexec/PlistBuddy \
-              -c "Print ExpirationDate" /tmp/profile.plist
+              -c "Print :UUID" "$RUNNER_TEMP/profile.plist"
+            echo "Verified $f"
           done
-      - name: Upload Development Profiles
+
+      - name: Upload profiles
         uses: actions/upload-artifact@v4
         with:
-          name: LOK-Development-Profiles
+          name: LOK-Provisioning-Profiles
           path: profiles/*.mobileprovision
           if-no-files-found: error
           retention-days: 7
