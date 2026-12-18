@@ -64,7 +64,7 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install pexpect requests
 
-      - name: Sign in and submit Apple verification code
+            - name: Sign in and submit Apple verification code
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -72,7 +72,7 @@ jobs:
           GH_REPOSITORY: ${{ github.repository }}
           GH_ACTOR: ${{ github.actor }}
         run: |
-          set -e
+          set -euo pipefail
 
           test -n "$APPLE_ID" || {
             echo "Missing APPLE_ID secret"
@@ -87,6 +87,7 @@ jobs:
           cat > login.py <<'PY'
           import os
           import re
+          import sys
           import time
           import requests
           import pexpect
@@ -95,28 +96,30 @@ jobs:
           repo = os.environ["GH_REPOSITORY"]
           actor = os.environ["GH_ACTOR"]
           token = os.environ["GH_TOKEN"]
+          password = os.environ["APPLE_PASSWORD"]
+          apple_id = os.environ["APPLE_ID"]
 
           headers = {
               "Authorization": f"Bearer {token}",
               "Accept": "application/vnd.github+json"
           }
 
-          url = (
-              f"https://api.github.com/repos/"
-              f"{repo}/issues/1/comments"
+          comments_url = (
+              f"https://api.github.com/repos/{repo}/issues/1/comments"
           )
 
           started = datetime.now(timezone.utc)
 
           child = pexpect.spawn(
               "crumble",
-              ["login", "--apple-id", os.environ["APPLE_ID"]],
+              ["login", "--apple-id", apple_id],
               encoding="utf-8",
               timeout=180
           )
 
           password_count = 0
-          code_submitted = False
+          code_count = 0
+          output = []
 
           password_pattern = (
               r"(?i)(password|passphrase)\s*[:>]"
@@ -124,7 +127,7 @@ jobs:
 
           verification_pattern = (
               r"(?i)(verification|two.factor|2fa)"
-              r".{0,50}(code|number)?\s*[:>]"
+              r".{0,80}(code|number)?\s*[:>]"
           )
 
           code_pattern = (
@@ -132,115 +135,126 @@ jobs:
               r"(verification\s*)?code\s*[:>]"
           )
 
-          while True:
-              index = child.expect([
-                  password_pattern,
-                  verification_pattern,
-                  code_pattern,
-                  pexpect.EOF,
-                  pexpect.TIMEOUT
-              ])
+          try:
+              while True:
+                  index = child.expect([
+                      password_pattern,
+                      verification_pattern,
+                      code_pattern,
+                      pexpect.EOF,
+                      pexpect.TIMEOUT
+                  ])
 
-              if index == 0:
-                  password_count += 1
+                  output.append(child.before or "")
+                  output.append(child.after or "")
 
-                  if password_count > 3:
-                      raise RuntimeError(
-                          "Too many Apple password prompts"
+                  if index == 0:
+                      password_count += 1
+
+                      if password_count > 4:
+                          raise RuntimeError(
+                              "Too many password prompts"
+                          )
+
+                      print(
+                          f"Apple password prompt #{password_count}"
                       )
 
-                  print(
-                      f"Apple password prompt #{password_count}"
-                  )
+                      child.sendline(password)
 
-                  child.sendline(
-                      os.environ["APPLE_PASSWORD"]
-                  )
+                  elif index in (1, 2):
+                      code_count += 1
 
-              elif index in (1, 2):
-                  if code_submitted:
-                      raise RuntimeError(
-                          "Unexpected second verification prompt"
+                      if code_count > 3:
+                          raise RuntimeError(
+                              "Too many verification prompts"
+                          )
+
+                      print(
+                          f"Apple verification prompt #{code_count}"
                       )
 
-                  print(
-                      "Waiting for a new six-digit code "
-                      "in GitHub Issue #1..."
-                  )
+                      code = None
 
-                  code = None
+                      for attempt in range(120):
+                          response = requests.get(
+                              comments_url,
+                              headers=headers,
+                              params={"per_page": 100},
+                              timeout=20
+                          )
+                          response.raise_for_status()
 
-                  for attempt in range(120):
-                      response = requests.get(
-                          url,
-                          headers=headers,
-                          params={"per_page": 100},
-                          timeout=20
-                      )
-                      response.raise_for_status()
+                          comments = response.json()
 
-                      comments = response.json()
+                          for comment in reversed(comments):
+                              if (
+                                  comment.get("user", {}).get("login")
+                                  != actor
+                              ):
+                                  continue
 
-                      for comment in reversed(comments):
-                          if (
-                              comment.get("user", {}).get("login")
-                              != actor
-                          ):
-                              continue
-
-                          created = datetime.fromisoformat(
-                              comment["created_at"].replace(
-                                  "Z", "+00:00"
+                              created = datetime.fromisoformat(
+                                  comment["created_at"].replace(
+                                      "Z", "+00:00"
+                                  )
                               )
-                          )
 
-                          if created <= started:
-                              continue
+                              if created <= started:
+                                  continue
 
-                          match = re.search(
-                              r"(?<!\d)(\d{6})(?!\d)",
-                              comment.get("body", "")
-                          )
+                              match = re.search(
+                                  r"(?<!\d)(\d{6})(?!\d)",
+                                  comment.get("body", "")
+                              )
 
-                          if match:
-                              code = match.group(1)
+                              if match:
+                                  code = match.group(1)
+                                  break
+
+                          if code:
                               break
 
-                      if code:
-                          break
+                          time.sleep(5)
 
-                      time.sleep(5)
+                      if not code:
+                          raise RuntimeError(
+                              "No new six-digit code found in Issue #1"
+                          )
 
-                  if not code:
+                      print("Submitting verification code...")
+                      child.sendline(code)
+
+                  elif index == 3:
+                      break
+
+                  else:
                       raise RuntimeError(
-                          "No new six-digit code found "
-                          "in GitHub Issue #1"
+                          "Apple login timed out"
                       )
 
-                  print("Submitting Apple verification code...")
-                  child.sendline(code)
-                  code_submitted = True
+              child.close()
+              child.wait()
 
-              elif index == 3:
-                  break
-
-              else:
+              if child.exitstatus != 0:
+                  diagnostic = "".join(output)
+                  diagnostic = diagnostic.replace(password, "[REDACTED]")
+                  diagnostic = diagnostic.replace(apple_id, "[APPLE_ID]")
+                  print("Crumble diagnostic output:")
+                  print(diagnostic[-3000:])
                   raise RuntimeError(
-                      "Apple login timed out"
+                      f"Crumble login failed: {child.exitstatus}"
                   )
 
-          child.close()
+              print("Crumble login completed.")
 
-          if child.exitstatus != 0:
-              raise RuntimeError(
-                  f"Crumble login failed: {child.exitstatus}"
-              )
-
-          print("Crumble login process finished.")
+          except Exception:
+              if child.isalive():
+                  child.close(force=True)
+              raise
           PY
 
           .venv/bin/python login.py
-
       - name: Fetch both provisioning profiles
         run: |
           set -e
