@@ -1,46 +1,34 @@
-
-name: Generate LOK Provisioning Profiles-RC
-
+name: Generate LOK Provisioning Profiles-RC v2
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
   issues: write
-
 jobs:
   generate:
     runs-on: macos-15
     timeout-minutes: 30
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-
       - name: Install Crumble
         run: cargo install crumble-cli --locked
-
       - name: Configure two iPhones
         run: |
-          mkdir -p .crumble profiles
-
+          mkdir -p .crumble profiles output
           cat > crumble.toml <<'EOF'
           [apple]
           team_id = "7GZCZ57D6F"
-
           [provisioning]
           backend = "free"
-
           [[target]]
           platform = "ios"
           app.name = "LOK"
           app.bundle_id = "app.pig365.LOK"
           app.version = "1.0.0"
           app.build_number = "1"
-
           [[target]]
           platform = "ios"
           app.name = "LOKadmin"
@@ -48,23 +36,19 @@ jobs:
           app.version = "1.0.0"
           app.build_number = "1"
           EOF
-
           cat > .crumble/devices.toml <<'EOF'
           [[device]]
           name = "iPhone 1"
           udid = "00008030-000A19D13E40802E"
-
           [[device]]
           name = "iPhone 2"
           udid = "00008150-00117CE83E82401C"
           EOF
-
       - name: Install login automation
         run: |
           python3 -m venv .venv
           .venv/bin/pip install pexpect requests
-
-            - name: Sign in and submit Apple verification code
+      - name: Sign in and submit Apple verification code
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -73,68 +57,52 @@ jobs:
           GH_ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
-
           test -n "$APPLE_ID" || {
             echo "Missing APPLE_ID secret"
             exit 1
           }
-
           test -n "$APPLE_PASSWORD" || {
             echo "Missing APPLE_PASSWORD secret"
             exit 1
           }
-
           cat > login.py <<'PY'
           import os
           import re
-          import sys
           import time
           import requests
           import pexpect
           from datetime import datetime, timezone
-
           repo = os.environ["GH_REPOSITORY"]
           actor = os.environ["GH_ACTOR"]
           token = os.environ["GH_TOKEN"]
           password = os.environ["APPLE_PASSWORD"]
           apple_id = os.environ["APPLE_ID"]
-
           headers = {
               "Authorization": f"Bearer {token}",
               "Accept": "application/vnd.github+json"
           }
-
           comments_url = (
               f"https://api.github.com/repos/{repo}/issues/1/comments"
           )
-
           started = datetime.now(timezone.utc)
-
           child = pexpect.spawn(
               "crumble",
               ["login", "--apple-id", apple_id],
               encoding="utf-8",
               timeout=180
           )
-
           password_count = 0
           code_count = 0
           output = []
-
-          password_pattern = (
-              r"(?i)(password|passphrase)\s*[:>]"
-          )
-
+          password_pattern = r"(?i)(password|passphrase)\s*[:>]"
           verification_pattern = (
               r"(?i)(verification|two.factor|2fa)"
               r".{0,80}(code|number)?\s*[:>]"
           )
-
           code_pattern = (
               r"(?i)(enter|input)?\s*"
               r"(verification\s*)?code\s*[:>]"
           )
-
           try:
               while True:
                   index = child.expect([
@@ -144,38 +112,28 @@ jobs:
                       pexpect.EOF,
                       pexpect.TIMEOUT
                   ])
-
                   output.append(child.before or "")
                   output.append(child.after or "")
-
                   if index == 0:
                       password_count += 1
-
                       if password_count > 4:
                           raise RuntimeError(
                               "Too many password prompts"
                           )
-
                       print(
                           f"Apple password prompt #{password_count}"
                       )
-
                       child.sendline(password)
-
                   elif index in (1, 2):
                       code_count += 1
-
                       if code_count > 3:
                           raise RuntimeError(
                               "Too many verification prompts"
                           )
-
                       print(
                           f"Apple verification prompt #{code_count}"
                       )
-
                       code = None
-
                       for attempt in range(120):
                           response = requests.get(
                               comments_url,
@@ -184,167 +142,122 @@ jobs:
                               timeout=20
                           )
                           response.raise_for_status()
-
-                          comments = response.json()
-
-                          for comment in reversed(comments):
+                          for comment in reversed(response.json()):
                               if (
                                   comment.get("user", {}).get("login")
                                   != actor
                               ):
                                   continue
-
                               created = datetime.fromisoformat(
                                   comment["created_at"].replace(
                                       "Z", "+00:00"
                                   )
                               )
-
                               if created <= started:
                                   continue
-
                               match = re.search(
                                   r"(?<!\d)(\d{6})(?!\d)",
                                   comment.get("body", "")
                               )
-
                               if match:
                                   code = match.group(1)
                                   break
-
                           if code:
                               break
-
                           time.sleep(5)
-
                       if not code:
                           raise RuntimeError(
                               "No new six-digit code found in Issue #1"
                           )
-
                       print("Submitting verification code...")
                       child.sendline(code)
-
                   elif index == 3:
                       break
-
                   else:
                       raise RuntimeError(
                           "Apple login timed out"
                       )
-
               child.close()
               child.wait()
-
               if child.exitstatus != 0:
                   diagnostic = "".join(output)
-                  diagnostic = diagnostic.replace(password, "[REDACTED]")
-                  diagnostic = diagnostic.replace(apple_id, "[APPLE_ID]")
+                  diagnostic = diagnostic.replace(
+                      password, "[REDACTED]"
+                  )
+                  diagnostic = diagnostic.replace(
+                      apple_id, "[APPLE_ID]"
+                  )
                   print("Crumble diagnostic output:")
                   print(diagnostic[-3000:])
                   raise RuntimeError(
                       f"Crumble login failed: {child.exitstatus}"
                   )
-
               print("Crumble login completed.")
-
           except Exception:
               if child.isalive():
                   child.close(force=True)
               raise
           PY
-
           .venv/bin/python login.py
       - name: Fetch both provisioning profiles
         run: |
           set -e
-
           crumble profile fetch --force --out profiles
-
           for bundle in app.pig365.LOK app.pig365.LOKadmin; do
             source=".crumble/${bundle}.mobileprovision"
-
             test -s "$source" || {
               echo "Missing profile: $source"
               exit 1
             }
-
             cp "$source" "profiles/${bundle}.mobileprovision"
           done
-
       - name: Verify profiles and device UDIDs
         run: |
           set -e
-
           for bundle in app.pig365.LOK app.pig365.LOKadmin; do
             profile="profiles/${bundle}.mobileprovision"
             decoded="$(mktemp)"
-
             security cms -D -i "$profile" > "$decoded"
-
             /usr/bin/python3 - "$decoded" "$bundle" <<'PY'
           import plistlib
           import sys
-
           path, expected_bundle = sys.argv[1], sys.argv[2]
-
           with open(path, "rb") as f:
-              p = plistlib.load(f)
-
-          app_id = p.get(
+              profile = plistlib.load(f)
+          app_id = profile.get(
               "Entitlements", {}
           ).get("application-identifier", "")
-
-          team = p.get("TeamIdentifier", [])
-          devices = p.get("ProvisionedDevices", [])
-
+          team = profile.get("TeamIdentifier", [])
+          devices = profile.get("ProvisionedDevices", [])
           expected = {
               "00008030-000A19D13E40802E",
               "00008150-00117CE83E82401C"
           }
-
           if not app_id.endswith("." + expected_bundle):
-              raise SystemExit(
-                  f"Wrong App ID: {app_id}"
-              )
-
+              raise SystemExit(f"Wrong App ID: {app_id}")
           if "7GZCZ57D6F" not in team:
-              raise SystemExit(
-                  f"Wrong Team ID: {team}"
-              )
-
+              raise SystemExit(f"Wrong Team ID: {team}")
           missing = expected - set(devices)
-
           if missing:
               raise SystemExit(
                   f"Missing device UDIDs: {sorted(missing)}"
               )
-
           print(f"Verified: {expected_bundle}")
-          print(f"Expiry: {p.get('ExpirationDate')}")
+          print(f"Expiry: {profile.get('ExpirationDate')}")
           PY
-
             rm -f "$decoded"
           done
-
       - name: Package profiles
         run: |
           set -e
-
-          mkdir -p output
-
           cp profiles/app.pig365.LOK.mobileprovision \
             output/LOK.mobileprovision
-
           cp profiles/app.pig365.LOKadmin.mobileprovision \
             output/LOKadmin.mobileprovision
-
           cd output
-
           zip -9 ../LOK-Profiles.zip \
             LOK.mobileprovision \
             LOKadmin.mobileprovision
-
       - name: Upload profiles
         uses: actions/upload-artifact@v4
         with:
