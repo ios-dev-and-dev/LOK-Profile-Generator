@@ -1,0 +1,150 @@
+name: LOK Profile Generator - Cook Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: lok-profile-generator
+  cancel-in-progress: false
+
+jobs:
+  cook-diagnostic:
+    runs-on: macos-15
+    timeout-minutes: 8
+
+    env:
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+
+    steps:
+      - name: Check secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_ID" || {
+            echo "::error::APPLE_ID missing"
+            exit 1
+          }
+          test -n "$APPLE_PASSWORD" || {
+            echo "::error::APPLE_PASSWORD missing"
+            exit 1
+          }
+          echo "Apple secrets detected."
+
+      - name: Download Cook
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/cook"
+
+          curl -fL --retry 2 \
+            --connect-timeout 15 \
+            --max-time 90 \
+            https://github.com/n3d1117/cook/releases/download/v1.1/cook.zip \
+            -o "$RUNNER_TEMP/cook.zip"
+
+          ditto -x -k \
+            "$RUNNER_TEMP/cook.zip" \
+            "$RUNNER_TEMP/cook"
+
+          COOK_BIN="$(find "$RUNNER_TEMP/cook" \
+            -type f -name cook | head -1)"
+
+          PLUGIN="$(find "$RUNNER_TEMP/cook" \
+            -type d -name CookMailPlugin.mailbundle | head -1)"
+
+          test -n "$COOK_BIN"
+          test -n "$PLUGIN"
+          test -x "$COOK_BIN"
+
+          echo "COOK_BIN=$COOK_BIN" >> "$GITHUB_ENV"
+          echo "PLUGIN=$PLUGIN" >> "$GITHUB_ENV"
+
+          echo "Cook downloaded."
+
+      - name: Install Mail plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo codesign --force --sign - "$PLUGIN"
+
+          sudo mkdir -p /Library/Mail/Bundles
+
+          sudo cp -R "$PLUGIN" \
+            /Library/Mail/Bundles/CookMailPlugin.mailbundle
+
+          sudo defaults write \
+            /Library/Preferences/com.apple.mail \
+            EnableBundles -bool true
+
+          defaults write com.apple.mail \
+            EnableBundles -bool true || true
+
+          open -a Mail
+          sleep 5
+
+          echo "Mail plugin installation step completed."
+
+      - name: Inspect Cook command
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$COOK_BIN" --help \
+            > "$RUNNER_TEMP/cook-help.txt" 2>&1 || true
+
+          "$COOK_BIN" update_profile --help \
+            > "$RUNNER_TEMP/profile-help.txt" 2>&1 || true
+
+          echo "Cook command inspection completed."
+
+      - name: Test Cook login with 90-second timeout
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          LOG="$RUNNER_TEMP/cook-login.log"
+
+          echo "Starting Cook login diagnostic."
+
+          timeout 90 "$COOK_BIN" \
+            --appleId "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            update_profile \
+            --bundle-id app.pig365.LOK \
+            --output-profile "$RUNNER_TEMP/diagnostic.mobileprovision" \
+            > "$LOG" 2>&1
+
+          STATUS=$?
+
+          echo "Cook exit status: $STATUS"
+
+          if [ -s "$RUNNER_TEMP/diagnostic.mobileprovision" ]; then
+            echo "Profile output detected."
+          fi
+
+          if [ "$STATUS" -eq 124 ]; then
+            echo "::error::Cook timed out after 90 seconds."
+          elif [ "$STATUS" -ne 0 ]; then
+            echo "::warning::Cook returned an error."
+          fi
+
+          echo "Diagnostic finished."
+
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cook-Diagnostic-Logs
+          path: |
+            ${{ runner.temp }}/cook-login.log
+            ${{ runner.temp }}/cook-help.txt
+            ${{ runner.temp }}/profile-help.txt
+          if-no-files-found: warn
+          retention-days: 3
