@@ -1,222 +1,239 @@
 
-name: LOK Profile Generator - Cook Diagnostic
+name: Generate LOK Provisioning Profiles
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
-  issues: read
-
-concurrency:
-  group: lok-profile-generator
-  cancel-in-progress: false
+  issues: write
 
 jobs:
-  cook-diagnostic:
-    name: Test Cook Authentication
+  generate:
     runs-on: macos-15
-    timeout-minutes: 8
-
-    env:
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+    timeout-minutes: 25
 
     steps:
-      - name: Check Apple Secrets
-        shell: bash
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Crumble
+        run: cargo install crumble-cli --locked
+
+      - name: Configure two iPhones
         run: |
-          set -euo pipefail
+          mkdir -p .crumble profiles
 
-          if [ -z "$APPLE_ID" ]; then
-            echo "::error::APPLE_ID is missing"
-            exit 1
-          fi
+          cat > crumble.toml <<'EOF'
+          [apple]
+          team_id = "7GZCZ57D6F"
 
-          if [ -z "$APPLE_PASSWORD" ]; then
-            echo "::error::APPLE_PASSWORD is missing"
-            exit 1
-          fi
+          [provisioning]
+          backend = "free"
 
-          echo "Apple secrets detected."
+          [[target]]
+          platform = "ios"
+          app.name = "LOK"
+          app.bundle_id = "app.pig365.LOK"
+          app.version = "1.0.0"
+          app.build_number = "1"
 
-      - name: Download Cook
-        shell: bash
+          [[target]]
+          platform = "ios"
+          app.name = "LOKadmin"
+          app.bundle_id = "app.pig365.LOKadmin"
+          app.version = "1.0.0"
+          app.build_number = "1"
+          EOF
+
+          cat > .crumble/devices.toml <<'EOF'
+          [[device]]
+          name = "iPhone 1"
+          udid = "00008030-000A19D13E40802E"
+
+          [[device]]
+          name = "iPhone 2"
+          udid = "00008150-00117CE83E82401C"
+          EOF
+
+      - name: Install login automation
         run: |
-          set -euo pipefail
+          python3 -m venv .venv
+          .venv/bin/pip install pexpect requests
 
-          mkdir -p "$RUNNER_TEMP/cook"
-
-          curl -fL \
-            --retry 2 \
-            --connect-timeout 15 \
-            --max-time 90 \
-            https://github.com/n3d1117/cook/releases/download/v1.1/cook.zip \
-            -o "$RUNNER_TEMP/cook.zip"
-
-          ditto -x -k \
-            "$RUNNER_TEMP/cook.zip" \
-            "$RUNNER_TEMP/cook"
-
-          COOK_BIN="$(find "$RUNNER_TEMP/cook" \
-            -type f -name cook | head -1)"
-
-          PLUGIN="$(find "$RUNNER_TEMP/cook" \
-            -type d -name CookMailPlugin.mailbundle | head -1)"
-
-          test -n "$COOK_BIN"
-          test -n "$PLUGIN"
-          test -x "$COOK_BIN"
-
-          echo "COOK_BIN=$COOK_BIN" >> "$GITHUB_ENV"
-          echo "PLUGIN=$PLUGIN" >> "$GITHUB_ENV"
-
-          echo "Cook downloaded successfully."
-
-      - name: Install Cook Mail Plugin
-        shell: bash
+      - name: Sign in and submit Apple verification code
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
-          set -euo pipefail
+          test -n "$APPLE_ID" || { echo "Missing APPLE_ID secret"; exit 1; }
+          test -n "$APPLE_PASSWORD" || { echo "Missing APPLE_PASSWORD secret"; exit 1; }
 
-          sudo codesign --force --sign - "$PLUGIN"
+          cat > login.py <<'PY'
+          import os, re, time, requests, pexpect, sys
 
-          sudo mkdir -p /Library/Mail/Bundles
+          repo = os.environ["GH_REPOSITORY"]
+          actor = os.environ["GH_ACTOR"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json"
+          }
+          url = f"https://api.github.com/repos/{repo}/issues/1/comments"
+          started = time.time()
 
-          sudo cp -R "$PLUGIN" \
-            /Library/Mail/Bundles/CookMailPlugin.mailbundle
-
-          sudo defaults write \
-            "/Library/Preferences/com.apple.mail" \
-            EnableBundles 1
-
-          open -a Mail || true
-
-          sleep 5
-
-          echo "Plugin copied and Mail launched."
-          echo "Plugin GUI activation is not confirmed."
-
-      - name: Inspect Cook CLI
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          "$COOK_BIN" --help \
-            > "$RUNNER_TEMP/cook-help.txt" 2>&1 || true
-
-          "$COOK_BIN" update_profile --help \
-            > "$RUNNER_TEMP/profile-help.txt" 2>&1 || true
-
-          echo "Cook CLI inspection completed."
-
-      - name: Run Cook with Python Timeout
-        id: cook
-        shell: bash
-        run: |
-          set -uo pipefail
-
-          cat > "$RUNNER_TEMP/run_cook.py" <<'PY'
-          import os
-          import sys
-          import subprocess
-          import re
-
-          binary = os.environ["COOK_BIN"]
-          apple_id = os.environ["APPLE_ID"]
-          password = os.environ["APPLE_PASSWORD"]
-          output = os.path.join(
-              os.environ["RUNNER_TEMP"],
-              "diagnostic.mobileprovision"
-          )
-          log_path = os.path.join(
-              os.environ["RUNNER_TEMP"],
-              "cook-login.log"
+          child = pexpect.spawn(
+              "crumble",
+              ["login", "--apple-id", os.environ["APPLE_ID"]],
+              encoding="utf-8",
+              timeout=180
           )
 
-          command = [
-              binary,
-              "--appleId", apple_id,
-              "--password", password,
-              "update_profile",
-              "--bundle-id", "app.pig365.LOK",
-              "--output-profile", output
-          ]
+          sent_password = False
+          sent_code = False
 
-          print("Starting Cook. Maximum runtime: 90 seconds.")
+          while True:
+              index = child.expect([
+                  r"(?i)password\s*:",
+                  r"(?i)(verification|two.factor|2fa|verification code|code)\s*:",
+                  pexpect.EOF,
+                  pexpect.TIMEOUT
+              ])
 
-          try:
-              result = subprocess.run(
-                  command,
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.STDOUT,
-                  text=True,
-                  timeout=90
-              )
-              status = result.returncode
-              log = result.stdout or ""
-              timed_out = False
+              if index == 0:
+                  if sent_password:
+                      raise RuntimeError("Unexpected second password prompt")
+                  child.sendline(os.environ["APPLE_PASSWORD"])
+                  sent_password = True
 
-          except subprocess.TimeoutExpired as exc:
-              status = 124
-              raw = exc.stdout or ""
-              if isinstance(raw, bytes):
-                  raw = raw.decode("utf-8", errors="replace")
-              log = raw
-              timed_out = True
+              elif index == 1:
+                  if sent_code:
+                      raise RuntimeError("Unexpected second verification prompt")
 
-          # Remove credentials and common sensitive values.
-          log = log.replace(password, "[REDACTED]")
-          log = log.replace(apple_id, "[APPLE_ID]")
-          log = re.sub(
-              r'(?i)(password|anisette|session|token)'
-              r'(\s*[:=]\s*)\S+',
-              r'\1\2[REDACTED]',
-              log
-          )
+                  print("Waiting for a six-digit code in GitHub Issue #1...")
+                  code = None
 
-          with open(log_path, "w", encoding="utf-8") as f:
-              f.write(log)
+                  for _ in range(120):
+                      response = requests.get(
+                          url, headers=headers, params={"per_page": 100}, timeout=20
+                      )
+                      response.raise_for_status()
 
-          print("Cook exit status:", status)
-          print("Timed out:", timed_out)
+                      for comment in reversed(response.json()):
+                          if comment.get("user", {}).get("login") != actor:
+                              continue
+                          if time.mktime(
+                              time.strptime(
+                                  comment["created_at"][:19],
+                                  "%Y-%m-%dT%H:%M:%S"
+                              )
+                          ) < started:
+                              continue
 
-          if os.path.isfile(output) and os.path.getsize(output) > 0:
-              print("Profile output detected.")
-          else:
-              print("No profile output detected.")
+                          match = re.search(
+                              r"(?<!\d)(\d{6})(?!\d)",
+                              comment.get("body", "")
+                          )
+                          if match:
+                              code = match.group(1)
+                              break
 
-          print("----- Cook diagnostic output -----")
-          print(log[-10000:])
-          print("----- End diagnostic output -----")
+                      if code:
+                          break
+                      time.sleep(5)
 
-          with open(
-              os.path.join(os.environ["GITHUB_OUTPUT"]),
-              "a",
-              encoding="utf-8"
-          ) as f:
-              f.write(f"status={status}\n")
-              f.write(f"timed_out={str(timed_out).lower()}\n")
+                  if not code:
+                      raise RuntimeError("No new six-digit code found in Issue #1")
 
-          sys.exit(0 if status == 0 else 1)
+                  child.sendline(code)
+                  sent_code = True
+
+              elif index == 2:
+                  break
+
+              else:
+                  raise RuntimeError("Apple login timed out")
+
+          child.close()
+          if child.exitstatus != 0:
+              raise RuntimeError(f"Crumble login failed: {child.exitstatus}")
+          print("Crumble login process finished.")
           PY
 
-          python3 "$RUNNER_TEMP/run_cook.py"
+          .venv/bin/python login.py
 
-      - name: Check Diagnostic Result
-        if: always()
-        shell: bash
+      - name: Fetch both provisioning profiles
         run: |
-          echo "Cook diagnostic finished."
-          echo "No production profiles are generated by this workflow."
+          crumble profile fetch --force --out profiles
 
-      - name: Upload Diagnostic Logs
-        if: always()
+          for bundle in app.pig365.LOK app.pig365.LOKadmin; do
+            source=".crumble/${bundle}.mobileprovision"
+            test -s "$source" || {
+              echo "Missing profile: $source"
+              exit 1
+            }
+            cp "$source" "profiles/${bundle}.mobileprovision"
+          done
+
+      - name: Verify profiles and device UDIDs
+        run: |
+          set -e
+
+          for bundle in app.pig365.LOK app.pig365.LOKadmin; do
+            profile="profiles/${bundle}.mobileprovision"
+            decoded="$(mktemp)"
+            security cms -D -i "$profile" > "$decoded"
+
+            /usr/bin/python3 - "$decoded" "$bundle" <<'PY'
+          import plistlib, sys
+
+          path, expected_bundle = sys.argv[1], sys.argv[2]
+          with open(path, "rb") as f:
+              p = plistlib.load(f)
+
+          app_id = p.get("Entitlements", {}).get("application-identifier", "")
+          team = p.get("TeamIdentifier", [])
+          devices = p.get("ProvisionedDevices", [])
+
+          expected = {
+              "00008030-000A19D13E40802E",
+              "00008150-00117CE83E82401C"
+          }
+
+          if not app_id.endswith("." + expected_bundle):
+              raise SystemExit(f"Wrong App ID: {app_id}")
+
+          if "7GZCZ57D6F" not in team:
+              raise SystemExit(f"Wrong Team ID: {team}")
+
+          missing = expected - set(devices)
+          if missing:
+              raise SystemExit(f"Missing device UDIDs: {sorted(missing)}")
+
+          print(f"Verified: {expected_bundle}")
+          print(f"Expiry: {p.get('ExpirationDate')}")
+          PY
+            rm -f "$decoded"
+          done
+
+      - name: Package profiles
+        run: |
+          mkdir -p output
+          cp profiles/app.pig365.LOK.mobileprovision output/LOK.mobileprovision
+          cp profiles/app.pig365.LOKadmin.mobileprovision output/LOKadmin.mobileprovision
+          cd output
+          zip -9 ../LOK-Profiles.zip LOK.mobileprovision LOKadmin.mobileprovision
+
+      - name: Upload profiles
         uses: actions/upload-artifact@v4
         with:
-          name: Cook-Diagnostic-Logs
-          path: |
-            ${{ runner.temp }}/cook-login.log
-            ${{ runner.temp }}/cook-help.txt
-            ${{ runner.temp }}/profile-help.txt
-          if-no-files-found: warn
-          retention-days: 3
+          name: LOK-Profiles
+          path: LOK-Profiles.zip
+          if-no-files-found: error
+          retention-days: 7
