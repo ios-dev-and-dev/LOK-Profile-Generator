@@ -1,5 +1,5 @@
 
-name: Generate LOK Provisioning Profiles
+name: Generate LOK Provisioning Profiles-RC
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ permissions:
 jobs:
   generate:
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -72,21 +72,41 @@ jobs:
           GH_REPOSITORY: ${{ github.repository }}
           GH_ACTOR: ${{ github.actor }}
         run: |
-          test -n "$APPLE_ID" || { echo "Missing APPLE_ID secret"; exit 1; }
-          test -n "$APPLE_PASSWORD" || { echo "Missing APPLE_PASSWORD secret"; exit 1; }
+          set -e
+
+          test -n "$APPLE_ID" || {
+            echo "Missing APPLE_ID secret"
+            exit 1
+          }
+
+          test -n "$APPLE_PASSWORD" || {
+            echo "Missing APPLE_PASSWORD secret"
+            exit 1
+          }
 
           cat > login.py <<'PY'
-          import os, re, time, requests, pexpect, sys
+          import os
+          import re
+          import time
+          import requests
+          import pexpect
+          from datetime import datetime, timezone
 
           repo = os.environ["GH_REPOSITORY"]
           actor = os.environ["GH_ACTOR"]
           token = os.environ["GH_TOKEN"]
+
           headers = {
               "Authorization": f"Bearer {token}",
               "Accept": "application/vnd.github+json"
           }
-          url = f"https://api.github.com/repos/{repo}/issues/1/comments"
-          started = time.time()
+
+          url = (
+              f"https://api.github.com/repos/"
+              f"{repo}/issues/1/comments"
+          )
+
+          started = datetime.now(timezone.utc)
 
           child = pexpect.spawn(
               "crumble",
@@ -95,74 +115,127 @@ jobs:
               timeout=180
           )
 
-          sent_password = False
-          sent_code = False
+          password_count = 0
+          code_submitted = False
+
+          password_pattern = (
+              r"(?i)(password|passphrase)\s*[:>]"
+          )
+
+          verification_pattern = (
+              r"(?i)(verification|two.factor|2fa)"
+              r".{0,50}(code|number)?\s*[:>]"
+          )
+
+          code_pattern = (
+              r"(?i)(enter|input)?\s*"
+              r"(verification\s*)?code\s*[:>]"
+          )
 
           while True:
               index = child.expect([
-                  r"(?i)password\s*:",
-                  r"(?i)(verification|two.factor|2fa|verification code|code)\s*:",
+                  password_pattern,
+                  verification_pattern,
+                  code_pattern,
                   pexpect.EOF,
                   pexpect.TIMEOUT
               ])
 
               if index == 0:
-                  if sent_password:
-                      raise RuntimeError("Unexpected second password prompt")
-                  child.sendline(os.environ["APPLE_PASSWORD"])
-                  sent_password = True
+                  password_count += 1
 
-              elif index == 1:
-                  if sent_code:
-                      raise RuntimeError("Unexpected second verification prompt")
+                  if password_count > 3:
+                      raise RuntimeError(
+                          "Too many Apple password prompts"
+                      )
 
-                  print("Waiting for a six-digit code in GitHub Issue #1...")
+                  print(
+                      f"Apple password prompt #{password_count}"
+                  )
+
+                  child.sendline(
+                      os.environ["APPLE_PASSWORD"]
+                  )
+
+              elif index in (1, 2):
+                  if code_submitted:
+                      raise RuntimeError(
+                          "Unexpected second verification prompt"
+                      )
+
+                  print(
+                      "Waiting for a new six-digit code "
+                      "in GitHub Issue #1..."
+                  )
+
                   code = None
 
-                  for _ in range(120):
+                  for attempt in range(120):
                       response = requests.get(
-                          url, headers=headers, params={"per_page": 100}, timeout=20
+                          url,
+                          headers=headers,
+                          params={"per_page": 100},
+                          timeout=20
                       )
                       response.raise_for_status()
 
-                      for comment in reversed(response.json()):
-                          if comment.get("user", {}).get("login") != actor:
+                      comments = response.json()
+
+                      for comment in reversed(comments):
+                          if (
+                              comment.get("user", {}).get("login")
+                              != actor
+                          ):
                               continue
-                          if time.mktime(
-                              time.strptime(
-                                  comment["created_at"][:19],
-                                  "%Y-%m-%dT%H:%M:%S"
+
+                          created = datetime.fromisoformat(
+                              comment["created_at"].replace(
+                                  "Z", "+00:00"
                               )
-                          ) < started:
+                          )
+
+                          if created <= started:
                               continue
 
                           match = re.search(
                               r"(?<!\d)(\d{6})(?!\d)",
                               comment.get("body", "")
                           )
+
                           if match:
                               code = match.group(1)
                               break
 
                       if code:
                           break
+
                       time.sleep(5)
 
                   if not code:
-                      raise RuntimeError("No new six-digit code found in Issue #1")
+                      raise RuntimeError(
+                          "No new six-digit code found "
+                          "in GitHub Issue #1"
+                      )
 
+                  print("Submitting Apple verification code...")
                   child.sendline(code)
-                  sent_code = True
+                  code_submitted = True
 
-              elif index == 2:
+              elif index == 3:
                   break
 
               else:
-                  raise RuntimeError("Apple login timed out")
+                  raise RuntimeError(
+                      "Apple login timed out"
+                  )
 
           child.close()
+
           if child.exitstatus != 0:
-              raise RuntimeError(f"Crumble login failed: {child.exitstatus}")
+              raise RuntimeError(
+                  f"Crumble login failed: {child.exitstatus}"
+              )
+
           print("Crumble login process finished.")
           PY
 
@@ -170,14 +243,18 @@ jobs:
 
       - name: Fetch both provisioning profiles
         run: |
+          set -e
+
           crumble profile fetch --force --out profiles
 
           for bundle in app.pig365.LOK app.pig365.LOKadmin; do
             source=".crumble/${bundle}.mobileprovision"
+
             test -s "$source" || {
               echo "Missing profile: $source"
               exit 1
             }
+
             cp "$source" "profiles/${bundle}.mobileprovision"
           done
 
@@ -188,16 +265,22 @@ jobs:
           for bundle in app.pig365.LOK app.pig365.LOKadmin; do
             profile="profiles/${bundle}.mobileprovision"
             decoded="$(mktemp)"
+
             security cms -D -i "$profile" > "$decoded"
 
             /usr/bin/python3 - "$decoded" "$bundle" <<'PY'
-          import plistlib, sys
+          import plistlib
+          import sys
 
           path, expected_bundle = sys.argv[1], sys.argv[2]
+
           with open(path, "rb") as f:
               p = plistlib.load(f)
 
-          app_id = p.get("Entitlements", {}).get("application-identifier", "")
+          app_id = p.get(
+              "Entitlements", {}
+          ).get("application-identifier", "")
+
           team = p.get("TeamIdentifier", [])
           devices = p.get("ProvisionedDevices", [])
 
@@ -207,28 +290,46 @@ jobs:
           }
 
           if not app_id.endswith("." + expected_bundle):
-              raise SystemExit(f"Wrong App ID: {app_id}")
+              raise SystemExit(
+                  f"Wrong App ID: {app_id}"
+              )
 
           if "7GZCZ57D6F" not in team:
-              raise SystemExit(f"Wrong Team ID: {team}")
+              raise SystemExit(
+                  f"Wrong Team ID: {team}"
+              )
 
           missing = expected - set(devices)
+
           if missing:
-              raise SystemExit(f"Missing device UDIDs: {sorted(missing)}")
+              raise SystemExit(
+                  f"Missing device UDIDs: {sorted(missing)}"
+              )
 
           print(f"Verified: {expected_bundle}")
           print(f"Expiry: {p.get('ExpirationDate')}")
           PY
+
             rm -f "$decoded"
           done
 
       - name: Package profiles
         run: |
+          set -e
+
           mkdir -p output
-          cp profiles/app.pig365.LOK.mobileprovision output/LOK.mobileprovision
-          cp profiles/app.pig365.LOKadmin.mobileprovision output/LOKadmin.mobileprovision
+
+          cp profiles/app.pig365.LOK.mobileprovision \
+            output/LOK.mobileprovision
+
+          cp profiles/app.pig365.LOKadmin.mobileprovision \
+            output/LOKadmin.mobileprovision
+
           cd output
-          zip -9 ../LOK-Profiles.zip LOK.mobileprovision LOKadmin.mobileprovision
+
+          zip -9 ../LOK-Profiles.zip \
+            LOK.mobileprovision \
+            LOKadmin.mobileprovision
 
       - name: Upload profiles
         uses: actions/upload-artifact@v4
