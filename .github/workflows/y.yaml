@@ -1,0 +1,136 @@
+
+name: Xcode Native Profile Validator
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_team_id:
+        description: "Your Apple Team ID"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xcode-native-profile-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate LOK Provisioning Profiles
+    if: github.actor == 'ggghhh-7000'
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    env:
+      EXPECTED_TEAM_ID: ${{ inputs.expected_team_id }}
+      LOK_PROFILE_BASE64: ${{ secrets.LOK_PROFILE_BASE64 }}
+      LOKADMIN_PROFILE_BASE64: ${{ secrets.LOKADMIN_PROFILE_BASE64 }}
+
+    steps:
+      - name: Check required secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$LOK_PROFILE_BASE64" || -z "$LOKADMIN_PROFILE_BASE64" ]]; then
+            echo "::error::Missing LOK_PROFILE_BASE64 or LOKADMIN_PROFILE_BASE64."
+            exit 1
+          fi
+
+          if [[ ! "$EXPECTED_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::Invalid Apple Team ID."
+            exit 1
+          fi
+
+      - name: Decode profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p profiles
+
+          printf '%s' "$LOK_PROFILE_BASE64" |
+            base64 -D > profiles/LOK.mobileprovision
+
+          printf '%s' "$LOKADMIN_PROFILE_BASE64" |
+            base64 -D > profiles/LOKAdmin.mobileprovision
+
+          test -s profiles/LOK.mobileprovision
+          test -s profiles/LOKAdmin.mobileprovision
+
+      - name: Verify profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          verify_profile() {
+            local file="$1"
+            local expected_bundle="$2"
+            local plist="$RUNNER_TEMP/profile.plist"
+
+            security cms -D -i "$file" -o "$plist"
+
+            EXPECTED_TEAM_ID="$EXPECTED_TEAM_ID" \
+            EXPECTED_BUNDLE="$expected_bundle" \
+            PROFILE_PLIST="$plist" \
+            python3 <<'PY'
+          import datetime
+          import os
+          import plistlib
+
+          with open(os.environ["PROFILE_PLIST"], "rb") as f:
+              profile = plistlib.load(f)
+
+          team = os.environ["EXPECTED_TEAM_ID"]
+          bundle = os.environ["EXPECTED_BUNDLE"]
+
+          if team not in profile.get("TeamIdentifier", []):
+              raise SystemExit("Team ID mismatch.")
+
+          app_id = profile.get("Entitlements", {}).get(
+              "application-identifier", ""
+          )
+
+          if app_id != f"{team}.{bundle}":
+              raise SystemExit(f"Bundle ID mismatch: {app_id}")
+
+          devices = profile.get("ProvisionedDevices", [])
+
+          if not devices:
+              raise SystemExit("Not an iOS Development profile.")
+
+          expiry = profile["ExpirationDate"]
+
+          if expiry.tzinfo is None:
+              expiry = expiry.replace(tzinfo=datetime.timezone.utc)
+
+          if expiry <= datetime.datetime.now(datetime.timezone.utc):
+              raise SystemExit("Provisioning profile expired.")
+
+          print("Team ID:", team)
+          print("Bundle ID:", bundle)
+          print("Registered devices:", len(devices))
+          print("Expiration:", expiry.isoformat())
+          PY
+
+            echo "Verified: $file"
+          }
+
+          verify_profile profiles/LOK.mobileprovision app.pig365.LOK
+          verify_profile profiles/LOKAdmin.mobileprovision app.pig365.LOKadmin
+
+      - name: Upload validated profiles
+        uses: actions/upload-artifact@v4
+        with:
+          name: LOK-Xcode-Native-Profiles
+          path: profiles/*.mobileprovision
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/profile.plist"
+          rm -rf profiles
