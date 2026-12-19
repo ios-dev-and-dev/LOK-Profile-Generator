@@ -1,6 +1,4 @@
-
 name: LOK Provisioning Profile Generator
-
 on:
   workflow_dispatch:
     inputs:
@@ -8,24 +6,19 @@ on:
         description: Apple Developer Team ID
         required: true
         default: "7GZCZ57D6F"
-
 permissions:
   contents: read
   issues: write
-
 jobs:
   generate:
     name: Generate LOK Profiles
     runs-on: macos-15
     timeout-minutes: 35
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install Fastlane
         run: brew install fastlane
-
       - name: Check Apple Secrets
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -41,7 +34,6 @@ jobs:
             exit 1
           }
           echo "Apple credentials ready."
-
       - name: Generate Profiles
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -53,23 +45,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           mkdir -p profiles
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-
           run_attempt() {
             local app="$1"
             local bundle="$2"
             local attempt="$3"
             local fifo="$TMP_DIR/${app}-${attempt}.fifo"
             local log="$TMP_DIR/${app}-${attempt}.log"
-
             mkfifo "$fifo"
             exec 3<> "$fifo"
-
             echo "Starting ${app}, attempt ${attempt}."
-
             env \
               FASTLANE_USER="$APPLE_ID" \
               FASTLANE_PASSWORD="$APPLE_PASSWORD" \
@@ -84,50 +71,40 @@ jobs:
                 --skip_install \
                 --output_path "profiles/${app}" \
                 <&3 >"$log" 2>&1 &
-
             local pid=$!
             local prompt=0
-
-            # Wait for a real Apple 2FA prompt.
+            local code=""
+            local since=""
+            # Wait for the actual input prompt, not merely 2FA being enabled.
             for i in $(seq 1 300); do
               if grep -Eqi \
-                "Two.factor Authentication|Please enter the 6 digit code|6 digit code" \
+                "Please enter the 6 digit code|Enter the 6 digit code" \
                 "$log" 2>/dev/null; then
                 prompt=1
                 break
               fi
-
               if ! kill -0 "$pid" 2>/dev/null; then
                 break
               fi
-
               sleep 2
             done
-
             if [[ "$prompt" -eq 1 ]]; then
-              echo "Apple 2FA prompt detected."
-
-              local since
+              echo "Actual Apple 2FA input prompt detected."
               since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
               gh api \
                 --method POST \
                 "repos/${GH_REPOSITORY}/issues/1/comments" \
-                -f body="🔐 Apple 已要求 ${app} 的 2FA 驗證碼。請留言：2FA:123456（替換成實際六位數驗證碼）。" \
+                -f body="🔐 Apple 正在要求 ${app} 的 2FA 驗證碼。請在此留言：2FA:123456（將 123456 替換成實際六位數驗證碼）。" \
                 >/dev/null
-
-              echo "Waiting for 2FA code in Issue #1."
-
-              local code=""
+              echo "Waiting for your 2FA code in Issue #1."
+              # Wait up to 15 minutes for the user's comment.
               for i in $(seq 1 180); do
                 if ! kill -0 "$pid" 2>/dev/null; then
                   break
                 fi
-
                 local comments
                 comments="$(gh api \
                   "repos/${GH_REPOSITORY}/issues/1/comments?per_page=100")"
-
                 code="$(printf '%s' "$comments" | jq -r \
                   --arg actor "$GH_ACTOR" \
                   --arg since "$since" '
@@ -146,82 +123,86 @@ jobs:
                   ]
                   | last // empty
                 ')"
-
                 if [[ "$code" =~ ^[0-9]{6}$ ]]; then
                   printf '%s\n' "$code" >&3
+                  echo "2FA code sent to Fastlane."
                   code=""
-                  echo "2FA code supplied to Fastlane."
                   break
                 fi
-
                 sleep 5
               done
-
-              if kill -0 "$pid" 2>/dev/null; then
-                echo "::error::Fastlane still waiting after 2FA input."
-                kill "$pid" 2>/dev/null || true
+              if [[ ! "$code" =~ ^[0-9]{6}$ ]]; then
+                # The code variable is cleared after sending.
+                if ! grep -q "2FA code sent to Fastlane" "$log" 2>/dev/null; then
+                  :
+                fi
+              fi
+              # Crucial fix: after sending the code, wait for Fastlane.
+              # Do not terminate it immediately after writing to the FIFO.
+              if grep -Eqi \
+                "Please enter the 6 digit code|Enter the 6 digit code" \
+                "$log" 2>/dev/null; then
+                echo "Waiting for Fastlane to finish Apple verification."
+                local finished=0
+                for i in $(seq 1 300); do
+                  if ! kill -0 "$pid" 2>/dev/null; then
+                    finished=1
+                    break
+                  fi
+                  sleep 2
+                done
+                if [[ "$finished" -eq 0 ]] && kill -0 "$pid" 2>/dev/null; then
+                  echo "::error::Fastlane did not finish within 10 minutes after 2FA."
+                  kill "$pid" 2>/dev/null || true
+                fi
               fi
             fi
-
+            # Close the input only after waiting for the process.
             exec 3>&-
-
             set +e
             wait "$pid"
             local result=$?
             set -e
-
             cat "$log"
             rm -f "$fifo"
-
             if [[ "$result" -ne 0 ]]; then
+              echo "::error::Fastlane exited with code ${result}."
               return 1
             fi
-
             local profile
             profile="$(find "profiles/${app}" \
               -type f -name "*.mobileprovision" | head -n 1)"
-
             if [[ -z "$profile" ]]; then
               echo "::error::${app} profile missing."
               return 1
             fi
-
             cp "$profile" "profiles/${app}.mobileprovision"
             echo "${app} profile generated."
           }
-
           generate_app() {
             local app="$1"
             local bundle="$2"
-
             for attempt in 1 2; do
               if run_attempt "$app" "$bundle" "$attempt"; then
                 return 0
               fi
-
               local log="$TMP_DIR/${app}-${attempt}.log"
-
               if [[ "$attempt" -eq 1 ]] &&
                  grep -q -- "-900007" "$log"; then
-                echo "Apple returned -900007. Retrying login once."
+                echo "Apple returned -900007. Retrying once."
                 continue
               fi
-
               echo "::error::${app} generation failed."
               return 1
             done
-
             echo "::error::${app} failed after retry."
             return 1
           }
-
           generate_app "LOK" "app.pig365.LOK"
           generate_app "LOKAdmin" "app.pig365.LOKadmin"
-
       - name: Verify Profiles
         run: |
           set -euo pipefail
-
           for profile in \
             profiles/LOK.mobileprovision \
             profiles/LOKAdmin.mobileprovision
@@ -230,7 +211,6 @@ jobs:
             security cms -D -i "$profile" -o /tmp/profile.plist
             echo "Validated: $(basename "$profile")"
           done
-
       - name: Upload Profiles
         uses: actions/upload-artifact@v4
         with:
