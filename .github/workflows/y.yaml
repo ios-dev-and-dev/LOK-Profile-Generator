@@ -27,23 +27,32 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Fastlane
-        run: |
-          brew install fastlane
+        run: brew install fastlane
 
       - name: Check Apple Secrets
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
         run: |
+          set -euo pipefail
+
           test -n "$APPLE_ID" || {
             echo "::error::Missing APPLE_ID"
             exit 1
           }
+
           test -n "$APPLE_PASSWORD" || {
             echo "::error::Missing APPLE_PASSWORD"
             exit 1
           }
-          echo "Apple ID and password are configured."
+
+          echo "Apple credentials configured."
+          if [ -n "$FASTLANE_SESSION" ]; then
+            echo "FASTLANE_SESSION is configured."
+          else
+            echo "No FASTLANE_SESSION. Password login will be used."
+          fi
 
       - name: Generate LOK and LOKAdmin Profiles
         env:
@@ -51,6 +60,8 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
           TEAM_ID: ${{ inputs.team_id }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
@@ -63,60 +74,17 @@ jobs:
             local app_name="$1"
             local bundle_id="$2"
             local output_dir="$3"
-            local log_file="$4"
             local fifo="$TMP_DIR/${app_name}.fifo"
+            local log_file="$TMP_DIR/${app_name}.log"
 
             mkdir -p "$output_dir"
             mkfifo "$fifo"
 
-            # Keep the FIFO open so Fastlane can wait for 2FA input.
+            # Open FIFO read/write so Fastlane can wait for input.
             exec 3<> "$fifo"
 
-            local since
-            since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Starting ${app_name} profile generation."
 
-            (
-              set +e
-
-              gh api \
-                "repos/${GITHUB_REPOSITORY}/issues/1/comments" \
-                -f body="🔐 ${app_name} 正在等待 Apple 登入。若 Fastlane 要求 2FA，請在此 Issue 留言：2FA: 123456（將 123456 換成實際六位數驗證碼）。" \
-                >/dev/null
-
-              deadline=$((SECONDS + 900))
-
-              while (( SECONDS < deadline )); do
-                comments="$(gh api \
-                  "repos/${GITHUB_REPOSITORY}/issues/1/comments?per_page=100" \
-                  2>/dev/null || echo '[]')"
-
-                code="$(printf '%s' "$comments" | jq -r \
-                  --arg actor "$GITHUB_ACTOR" \
-                  --arg since "$since" '
-                  [
-                    .[]
-                    | select(.user.login == $actor and .created_at > $since)
-                    | .body
-                    | try capture("(?m)^2FA[: ]+([0-9]{6})$").captures[0].string
-                      catch empty
-                  ]
-                  | map(select(length == 6))
-                  | last // empty
-                ')"
-
-                if [[ -n "$code" ]]; then
-                  printf '%s\n' "$code" > "$fifo"
-                  exit 0
-                fi
-
-                sleep 8
-              done
-
-              echo "::error::Timed out waiting for 2FA code."
-            ) &
-            local poll_pid=$!
-
-            set +e
             FASTLANE_USER="$APPLE_ID" \
             FASTLANE_PASSWORD="$APPLE_PASSWORD" \
             FASTLANE_SESSION="$FASTLANE_SESSION" \
@@ -129,19 +97,102 @@ jobs:
               --force \
               --skip_install \
               --output_path "$output_dir" \
-              < "$fifo" 2>&1 | tee "$log_file"
+              <&3 > "$log_file" 2>&1 &
 
-            local result=${PIPESTATUS[0]}
+            local fastlane_pid=$!
+            local prompt_seen=0
+
+            # Wait for the actual Apple 2FA prompt.
+            for i in $(seq 1 450); do
+              if grep -Eqi \
+                "Please enter the 6 digit code|6 digit code" \
+                "$log_file" 2>/dev/null; then
+                prompt_seen=1
+                break
+              fi
+
+              if ! kill -0 "$fastlane_pid" 2>/dev/null; then
+                break
+              fi
+
+              sleep 2
+            done
+
+            if [[ "$prompt_seen" -eq 1 ]]; then
+              echo "Apple 2FA prompt detected."
+
+              local prompt_time
+              prompt_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+              gh api \
+                --method POST \
+                "repos/${GH_REPOSITORY}/issues/1/comments" \
+                -f body="🔐 Apple 已要求 ${app_name} 的 2FA 驗證碼。請留言：2FA:123456（替換成實際六位數驗證碼）。" \
+                >/dev/null
+
+              echo "Waiting for your Issue #1 verification code."
+
+              local code=""
+              for i in $(seq 1 180); do
+                if ! kill -0 "$fastlane_pid" 2>/dev/null; then
+                  break
+                fi
+
+                local comments
+                comments="$(gh api \
+                  "repos/${GH_REPOSITORY}/issues/1/comments?per_page=100" \
+                  2>/dev/null || printf '[]')"
+
+                code="$(printf '%s' "$comments" | jq -r \
+                  --arg actor "$GH_ACTOR" \
+                  --arg since "$prompt_time" '
+                  [
+                    .[]
+                    | select(
+                        .user.login == $actor
+                        and .created_at >= $since
+                      )
+                    | .body
+                    | try (
+                        capture(
+                          "(?m)^2FA:[[:space:]]*(?<code>[0-9]{6})[[:space:]]*$"
+                        ).code
+                      ) catch empty
+                  ]
+                  | last // empty
+                ')"
+
+                if [[ "$code" =~ ^[0-9]{6}$ ]]; then
+                  echo "Verification code received."
+                  printf '%s\n' "$code" >&3
+                  code=""
+                  break
+                fi
+
+                sleep 5
+              done
+
+              if [[ -n "$code" ]] || kill -0 "$fastlane_pid" 2>/dev/null; then
+                if ! grep -q "Login successful" "$log_file" 2>/dev/null; then
+                  echo "Checking Fastlane result."
+                fi
+              fi
+            else
+              echo "No 2FA prompt detected."
+            fi
+
+            # Close the input descriptor and collect Fastlane result.
+            exec 3>&-
+
+            set +e
+            wait "$fastlane_pid"
+            local result=$?
             set -e
 
-            kill "$poll_pid" 2>/dev/null || true
-            wait "$poll_pid" 2>/dev/null || true
-            exec 3>&-
-            rm -f "$fifo"
+            cat "$log_file"
 
             if [[ "$result" -ne 0 ]]; then
               echo "::error::${app_name} profile generation failed."
-              tail -n 30 "$log_file"
               return 1
             fi
 
@@ -150,7 +201,7 @@ jobs:
               -name "*.mobileprovision" | head -n 1)"
 
             if [[ -z "$profile" ]]; then
-              echo "::error::${app_name} profile not found."
+              echo "::error::${app_name} profile was not generated."
               return 1
             fi
 
@@ -161,14 +212,12 @@ jobs:
           run_sigh \
             "LOK" \
             "app.pig365.LOK" \
-            "profiles/LOK" \
-            "$TMP_DIR/lok.log"
+            "profiles/LOK"
 
           run_sigh \
             "LOKAdmin" \
             "app.pig365.LOKadmin" \
-            "profiles/LOKAdmin" \
-            "$TMP_DIR/lokadmin.log"
+            "profiles/LOKAdmin"
 
       - name: Verify Profiles
         run: |
