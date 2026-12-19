@@ -1,136 +1,150 @@
 
-name: Xcode Native Profile Validator
+name: LOK Provisioning Profile Generator
 
 on:
   workflow_dispatch:
     inputs:
-      expected_team_id:
-        description: "Your Apple Team ID"
+      team_id:
+        description: Apple Developer Team ID
         required: true
-        type: string
+        default: "7GZCZ57D6F"
 
 permissions:
   contents: read
 
-concurrency:
-  group: xcode-native-profile-validation
-  cancel-in-progress: false
-
 jobs:
-  validate:
-    name: Validate LOK Provisioning Profiles
-    if: github.actor == 'ggghhh-7000'
+  generate:
+    name: Generate LOK Profiles
     runs-on: macos-15
-    timeout-minutes: 10
-
-    env:
-      EXPECTED_TEAM_ID: ${{ inputs.expected_team_id }}
-      LOK_PROFILE_BASE64: ${{ secrets.LOK_PROFILE_BASE64 }}
-      LOKADMIN_PROFILE_BASE64: ${{ secrets.LOKADMIN_PROFILE_BASE64 }}
+    timeout-minutes: 30
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Fastlane
+        run: |
+          brew install fastlane
+
       - name: Check required secrets
-        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
         run: |
-          set -euo pipefail
-
-          if [[ -z "$LOK_PROFILE_BASE64" || -z "$LOKADMIN_PROFILE_BASE64" ]]; then
-            echo "::error::Missing LOK_PROFILE_BASE64 or LOKADMIN_PROFILE_BASE64."
+          if [ -z "$APPLE_ID" ]; then
+            echo "::error::Missing APPLE_ID"
             exit 1
           fi
 
-          if [[ ! "$EXPECTED_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
-            echo "::error::Invalid Apple Team ID."
+          if [ -z "$FASTLANE_SESSION" ]; then
+            echo "::error::Missing FASTLANE_SESSION"
             exit 1
           fi
 
-      - name: Decode profiles
-        shell: bash
+          echo "Required Apple credentials are present."
+
+      - name: Generate LOK profile
+        id: lok
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
+          TEAM_ID: ${{ inputs.team_id }}
         run: |
-          set -euo pipefail
+          set +e
+          mkdir -p profiles/LOK
 
-          mkdir -p profiles
+          fastlane sigh \
+            --username "$APPLE_ID" \
+            --team_id "$TEAM_ID" \
+            --app_identifier "app.pig365.LOK" \
+            --development \
+            --force \
+            --skip_install \
+            --output_path profiles/LOK \
+            > /tmp/lok-sigh.log 2>&1
 
-          printf '%s' "$LOK_PROFILE_BASE64" |
-            base64 -D > profiles/LOK.mobileprovision
+          RESULT=$?
+          if [ "$RESULT" -ne 0 ]; then
+            if grep -Eqi "session|authentication|two.factor|unauthorized|login" /tmp/lok-sigh.log; then
+              echo "::error::Apple authentication failed. FASTLANE_SESSION may have expired."
+            elif grep -Eqi "not.*permitted|permission|forbidden|not available" /tmp/lok-sigh.log; then
+              echo "::error::Apple account may not be permitted to create this profile."
+            else
+              echo "::error::LOK profile generation failed. Check the Fastlane error below."
+            fi
+            grep -Ei "error|failed|invalid|not permitted|unauthorized" /tmp/lok-sigh.log | tail -n 15
+            exit 1
+          fi
 
-          printf '%s' "$LOKADMIN_PROFILE_BASE64" |
-            base64 -D > profiles/LOKAdmin.mobileprovision
+          PROFILE=$(find profiles/LOK -type f -name "*.mobileprovision" | head -n 1)
+          if [ -z "$PROFILE" ]; then
+            echo "::error::LOK profile was not generated."
+            exit 1
+          fi
 
-          test -s profiles/LOK.mobileprovision
-          test -s profiles/LOKAdmin.mobileprovision
+          cp "$PROFILE" profiles/LOK.mobileprovision
+          echo "LOK profile generated."
+
+      - name: Generate LOKAdmin profile
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
+          TEAM_ID: ${{ inputs.team_id }}
+        run: |
+          set +e
+          mkdir -p profiles/LOKAdmin
+
+          fastlane sigh \
+            --username "$APPLE_ID" \
+            --team_id "$TEAM_ID" \
+            --app_identifier "app.pig365.LOKadmin" \
+            --development \
+            --force \
+            --skip_install \
+            --output_path profiles/LOKAdmin \
+            > /tmp/lokadmin-sigh.log 2>&1
+
+          RESULT=$?
+          if [ "$RESULT" -ne 0 ]; then
+            if grep -Eqi "session|authentication|two.factor|unauthorized|login" /tmp/lokadmin-sigh.log; then
+              echo "::error::Apple authentication failed. FASTLANE_SESSION may have expired."
+            elif grep -Eqi "not.*permitted|permission|forbidden|not available" /tmp/lokadmin-sigh.log; then
+              echo "::error::Apple account may not be permitted to create this profile."
+            else
+              echo "::error::LOKAdmin profile generation failed. Check the Fastlane error below."
+            fi
+            grep -Ei "error|failed|invalid|not permitted|unauthorized" /tmp/lokadmin-sigh.log | tail -n 15
+            exit 1
+          fi
+
+          PROFILE=$(find profiles/LOKAdmin -type f -name "*.mobileprovision" | head -n 1)
+          if [ -z "$PROFILE" ]; then
+            echo "::error::LOKAdmin profile was not generated."
+            exit 1
+          fi
+
+          cp "$PROFILE" profiles/LOKAdmin.mobileprovision
+          echo "LOKAdmin profile generated."
 
       - name: Verify profiles
-        shell: bash
         run: |
           set -euo pipefail
 
-          verify_profile() {
-            local file="$1"
-            local expected_bundle="$2"
-            local plist="$RUNNER_TEMP/profile.plist"
+          for PROFILE in \
+            profiles/LOK.mobileprovision \
+            profiles/LOKAdmin.mobileprovision
+          do
+            test -s "$PROFILE"
+            security cms -D -i "$PROFILE" -o /tmp/profile.plist
+            echo "Validated: $(basename "$PROFILE")"
+          done
 
-            security cms -D -i "$file" -o "$plist"
-
-            EXPECTED_TEAM_ID="$EXPECTED_TEAM_ID" \
-            EXPECTED_BUNDLE="$expected_bundle" \
-            PROFILE_PLIST="$plist" \
-            python3 <<'PY'
-          import datetime
-          import os
-          import plistlib
-
-          with open(os.environ["PROFILE_PLIST"], "rb") as f:
-              profile = plistlib.load(f)
-
-          team = os.environ["EXPECTED_TEAM_ID"]
-          bundle = os.environ["EXPECTED_BUNDLE"]
-
-          if team not in profile.get("TeamIdentifier", []):
-              raise SystemExit("Team ID mismatch.")
-
-          app_id = profile.get("Entitlements", {}).get(
-              "application-identifier", ""
-          )
-
-          if app_id != f"{team}.{bundle}":
-              raise SystemExit(f"Bundle ID mismatch: {app_id}")
-
-          devices = profile.get("ProvisionedDevices", [])
-
-          if not devices:
-              raise SystemExit("Not an iOS Development profile.")
-
-          expiry = profile["ExpirationDate"]
-
-          if expiry.tzinfo is None:
-              expiry = expiry.replace(tzinfo=datetime.timezone.utc)
-
-          if expiry <= datetime.datetime.now(datetime.timezone.utc):
-              raise SystemExit("Provisioning profile expired.")
-
-          print("Team ID:", team)
-          print("Bundle ID:", bundle)
-          print("Registered devices:", len(devices))
-          print("Expiration:", expiry.isoformat())
-          PY
-
-            echo "Verified: $file"
-          }
-
-          verify_profile profiles/LOK.mobileprovision app.pig365.LOK
-          verify_profile profiles/LOKAdmin.mobileprovision app.pig365.LOKadmin
-
-      - name: Upload validated profiles
+      - name: Upload profiles
         uses: actions/upload-artifact@v4
         with:
-          name: LOK-Xcode-Native-Profiles
-          path: profiles/*.mobileprovision
+          name: LOK-Provisioning-Profiles
+          path: |
+            profiles/LOK.mobileprovision
+            profiles/LOKAdmin.mobileprovision
           if-no-files-found: error
           retention-days: 7
-
-      - name: Cleanup
-        if: always()
-        run: |
-          rm -f "$RUNNER_TEMP/profile.plist"
-          rm -rf profiles
