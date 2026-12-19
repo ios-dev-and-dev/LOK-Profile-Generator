@@ -22,6 +22,7 @@ jobs:
     env:
       FASTLANE_USER: ${{ secrets.APPLE_ID }}
       FASTLANE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      FASTLANE_TEAM_ID: "275KPW2WWB"
       FASTLANE_SKIP_UPDATE_CHECK: "1"
       FASTLANE_HIDE_CHANGELOG: "1"
       FASTLANE_ALLOW_PIPED_INPUT: "1"
@@ -40,7 +41,13 @@ jobs:
             exit 1
           fi
 
+          if [[ -z "$FASTLANE_TEAM_ID" ]]; then
+            echo "::error::Missing FASTLANE_TEAM_ID."
+            exit 1
+          fi
+
           echo "Apple credentials are available."
+          echo "Using Personal Team ID: $FASTLANE_TEAM_ID"
 
       - name: Install Fastlane
         shell: bash
@@ -256,6 +263,7 @@ jobs:
             --skip_install \
             --app_identifier "app.pig365.LOK" \
             --username "$FASTLANE_USER" \
+            --team_id "$FASTLANE_TEAM_ID" \
             --output_path "profiles" \
             --filename "app.pig365.LOK.mobileprovision"
 
@@ -270,6 +278,7 @@ jobs:
             --skip_install \
             --app_identifier "app.pig365.LOKadmin" \
             --username "$FASTLANE_USER" \
+            --team_id "$FASTLANE_TEAM_ID" \
             --output_path "profiles" \
             --filename "app.pig365.LOKadmin.mobileprovision"
 
