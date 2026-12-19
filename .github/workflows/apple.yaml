@@ -47,16 +47,17 @@ jobs:
           fi
 
           echo "Apple credentials are available."
-          echo "Using Personal Team ID: $FASTLANE_TEAM_ID"
+          echo "Using Team ID: $FASTLANE_TEAM_ID"
 
       - name: Install Fastlane
         shell: bash
         run: |
           set -euo pipefail
-          gem install fastlane --no-document
+
+          gem install fastlane -v 2.243.0 --no-document
           fastlane --version
 
-      - name: Start Apple authentication and wait for Issue 1 OTP
+      - name: Start Apple authentication and wait for fresh OTP
         shell: bash
         run: |
           set -euo pipefail
@@ -71,35 +72,66 @@ jobs:
           import time
           import json
           import urllib.request
+          import datetime
+          import uuid
 
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GH_TOKEN"]
           actor = "ggghhh-7000"
 
-          def latest_code():
-              url = (
-                  f"https://api.github.com/repos/{repo}"
-                  "/issues/1/comments?per_page=100"
-              )
+          api_url = (
+              f"https://api.github.com/repos/{repo}"
+              "/issues/1/comments?per_page=100"
+          )
 
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28"
+          }
+
+          def get_comments():
               request = urllib.request.Request(
-                  url,
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                      "X-GitHub-Api-Version": "2022-11-28"
-                  }
+                  api_url,
+                  headers=headers
               )
 
-              with urllib.request.urlopen(request, timeout=20) as response:
-                  comments = json.loads(response.read())
+              with urllib.request.urlopen(
+                  request,
+                  timeout=20
+              ) as response:
+                  return json.loads(response.read())
 
-              comments.sort(
-                  key=lambda item: item.get("created_at", "")
-              )
+          # Record the latest comment before Apple login starts.
+          baseline = get_comments()
+          baseline_id = max(
+              [item["id"] for item in baseline],
+              default=0
+          )
 
-              for comment in reversed(comments):
+          auth_started = datetime.datetime.now(
+              datetime.timezone.utc
+          )
+
+          def latest_fresh_code():
+              comments = get_comments()
+
+              for comment in sorted(
+                  comments,
+                  key=lambda item: item.get("created_at", ""),
+                  reverse=True
+              ):
+                  if comment.get("id", 0) <= baseline_id:
+                      continue
+
                   if comment.get("user", {}).get("login") != actor:
+                      continue
+
+                  created = datetime.datetime.fromisoformat(
+                      comment["created_at"].replace("Z", "+00:00")
+                  )
+
+                  if created < auth_started:
                       continue
 
                   codes = re.findall(
@@ -135,67 +167,71 @@ jobs:
 
           buffer = ""
           code_sent = False
+          prompt_seen = False
           deadline = time.time() + 600
           last_notice = 0
 
           print("Apple login started.")
           print("Waiting for Apple 2FA request.")
+          print("Only newly posted Issue #1 codes are accepted.")
 
           try:
               while time.time() < deadline:
-
                   ready, _, _ = select.select(
                       [master], [], [], 1
                   )
 
                   if ready:
                       try:
-                          chunk = os.read(master, 4096).decode(
-                              "utf-8", errors="ignore"
+                          chunk = os.read(
+                              master,
+                              4096
+                          ).decode(
+                              "utf-8",
+                              errors="ignore"
                           )
                       except OSError:
                           break
 
                       buffer += chunk
 
+                      # Keep enough output to detect the session export.
+                      if len(buffer) > 200000:
+                          buffer = buffer[-100000:]
+
                       if (
-                          not code_sent
+                          not prompt_seen
                           and re.search(
                               r"6.?digit code|verification code|"
-                              r"two.factor|two-factor",
+                              r"two.factor|two-factor|"
+                              r"enter.*code",
                               buffer,
                               re.IGNORECASE
                           )
                       ):
+                          prompt_seen = True
                           print(
-                              "Apple is requesting verification. "
+                              "Apple requested verification. "
                               "Check Issue #1."
                           )
 
-                          while time.time() < deadline:
-                              try:
-                                  code = latest_code()
-                              except Exception:
-                                  code = None
+                  if prompt_seen and not code_sent:
+                      try:
+                          code = latest_fresh_code()
+                      except Exception:
+                          code = None
 
-                              if code:
-                                  os.write(
-                                      master,
-                                      (code + "\n").encode()
-                                  )
-                                  code_sent = True
-                                  print(
-                                      "Verification code submitted."
-                                  )
-                                  break
+                      if code:
+                          os.write(
+                              master,
+                              (code + "\n").encode()
+                          )
+                          code_sent = True
+                          print("Fresh verification code submitted.")
 
-                              if time.time() - last_notice > 30:
-                                  print(
-                                      "Still waiting for Issue #1 code."
-                                  )
-                                  last_notice = time.time()
-
-                              time.sleep(3)
+                      elif time.time() - last_notice > 30:
+                          print("Still waiting for a fresh OTP.")
+                          last_notice = time.time()
 
                   if process.poll() is not None:
                       break
@@ -208,16 +244,53 @@ jobs:
 
               if process.returncode != 0:
                   raise RuntimeError(
-                      "Apple authentication failed."
+                      "Apple authentication command failed."
                   )
 
               if not code_sent:
                   raise RuntimeError(
-                      "No 2FA code was submitted. "
-                      "Session was not verified."
+                      "No fresh 2FA code was submitted."
                   )
 
-              print("Apple authentication command completed.")
+              # Extract the FASTLANE_SESSION export from spaceauth output.
+              matches = re.findall(
+                  r"(?:export\s+)?FASTLANE_SESSION\s*=\s*"
+                  r"(['\"])(.*?)\1",
+                  buffer,
+                  re.DOTALL
+              )
+
+              if not matches:
+                  raise RuntimeError(
+                      "spaceauth completed but did not expose "
+                      "a FASTLANE_SESSION value. "
+                      "Refusing to continue with an unverified session."
+                  )
+
+              session = matches[-1][1]
+
+              if not session.strip():
+                  raise RuntimeError(
+                      "FASTLANE_SESSION is empty."
+                  )
+
+              # Store the session as a GitHub Actions environment value.
+              delimiter = "SESSION_" + uuid.uuid4().hex
+
+              with open(
+                  os.environ["GITHUB_ENV"],
+                  "a",
+                  encoding="utf-8"
+              ) as output:
+                  output.write(
+                      f"FASTLANE_SESSION<<{delimiter}\n"
+                  )
+                  output.write(session)
+                  output.write("\n")
+                  output.write(f"{delimiter}\n")
+
+              print("FASTLANE_SESSION captured.")
+              print("Authentication command completed.")
 
           except Exception as error:
               if process.poll() is None:
@@ -230,10 +303,15 @@ jobs:
               os.close(master)
           PY
 
-      - name: Verify Fastlane session file
+      - name: Verify Fastlane session
         shell: bash
         run: |
           set -euo pipefail
+
+          if [[ -z "${FASTLANE_SESSION:-}" ]]; then
+            echo "::error::FASTLANE_SESSION is missing."
+            exit 1
+          fi
 
           SESSION_DIR="$HOME/.fastlane/spaceship"
 
@@ -244,45 +322,69 @@ jobs:
             exit 1
           fi
 
-          echo "Fastlane session file exists."
+          echo "Fastlane session data is present."
 
-      - name: Prepare profile output
+      - name: Generate LOK and LOKAdmin profiles
         shell: bash
         run: |
           set -euo pipefail
+
           mkdir -p profiles
+          mkdir -p "$RUNNER_TEMP/fastlane-logs"
 
-      - name: Generate LOK Development Profile
-        shell: bash
-        run: |
-          set -euo pipefail
+          run_sigh() {
+            local app_id="$1"
+            local filename="$2"
+            local log_file="$RUNNER_TEMP/fastlane-logs/${filename}.log"
+            local attempt=1
+            local max_attempts=3
 
-          fastlane sigh \
-            --development \
-            --force \
-            --skip_install \
-            --app_identifier "app.pig365.LOK" \
-            --username "$FASTLANE_USER" \
-            --team_id "$FASTLANE_TEAM_ID" \
-            --output_path "profiles" \
-            --filename "app.pig365.LOK.mobileprovision"
+            while [[ "$attempt" -le "$max_attempts" ]]; do
+              echo "Generating profile: $app_id (attempt $attempt)"
 
-      - name: Generate LOKAdmin Development Profile
-        shell: bash
-        run: |
-          set -euo pipefail
+              if fastlane sigh \
+                --development \
+                --force \
+                --skip_install \
+                --app_identifier "$app_id" \
+                --username "$FASTLANE_USER" \
+                --team_id "$FASTLANE_TEAM_ID" \
+                --output_path "profiles" \
+                --filename "$filename" \
+                2>&1 | tee "$log_file"
+              then
+                echo "Profile generation succeeded: $filename"
+                return 0
+              fi
 
-          fastlane sigh \
-            --development \
-            --force \
-            --skip_install \
-            --app_identifier "app.pig365.LOKadmin" \
-            --username "$FASTLANE_USER" \
-            --team_id "$FASTLANE_TEAM_ID" \
-            --output_path "profiles" \
-            --filename "app.pig365.LOKadmin.mobileprovision"
+              if [[ "$attempt" -lt "$max_attempts" ]] && \
+                grep -Eqi \
+                '502|503|504|unpack1|Bad Gateway|Service Unavailable|Gateway Timeout' \
+                "$log_file"
+              then
+                echo "::warning::Temporary Apple/Fastlane error. Retrying."
+                sleep $((attempt * 15))
+                attempt=$((attempt + 1))
+                continue
+              fi
 
-      - name: Verify generated profiles
+              echo "::error::Profile generation failed: $app_id"
+              return 1
+            done
+
+            echo "::error::Retry limit reached for $app_id"
+            return 1
+          }
+
+          run_sigh \
+            "app.pig365.LOK" \
+            "app.pig365.LOK.mobileprovision"
+
+          run_sigh \
+            "app.pig365.LOKadmin" \
+            "app.pig365.LOKadmin.mobileprovision"
+
+      - name: Verify generated profiles and Team ID
         shell: bash
         run: |
           set -euo pipefail
@@ -291,18 +393,34 @@ jobs:
             profiles/app.pig365.LOK.mobileprovision \
             profiles/app.pig365.LOKadmin.mobileprovision
           do
-            test -s "$file"
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Missing profile: $file"
+              exit 1
+            fi
 
-            security cms -D -i "$file" \
-              > /tmp/profile.plist
+            plist_file="$RUNNER_TEMP/profile.plist"
+
+            security cms -D -i "$file" > "$plist_file"
+
+            actual_team=$(
+              /usr/libexec/PlistBuddy \
+                -c "Print :TeamIdentifier:0" \
+                "$plist_file"
+            )
+
+            if [[ "$actual_team" != "$FASTLANE_TEAM_ID" ]]; then
+              echo "::error::Wrong Team ID in $file: $actual_team"
+              exit 1
+            fi
 
             echo "Verified: $(basename "$file")"
+            echo "Team ID: $actual_team"
 
             /usr/libexec/PlistBuddy \
-              -c "Print UUID" /tmp/profile.plist
+              -c "Print :UUID" "$plist_file"
 
             /usr/libexec/PlistBuddy \
-              -c "Print ExpirationDate" /tmp/profile.plist
+              -c "Print :ExpirationDate" "$plist_file"
           done
 
       - name: Upload Development Profiles
@@ -318,4 +436,5 @@ jobs:
         shell: bash
         run: |
           rm -f "$HOME"/.fastlane/spaceship/*/cookie
-          rm -f /tmp/profile.plist
+          rm -f "$RUNNER_TEMP/profile.plist"
+          rm -rf "$RUNNER_TEMP/fastlane-logs"
