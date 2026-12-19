@@ -11,12 +11,16 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   generate:
     name: Generate LOK Profiles
     runs-on: macos-15
     timeout-minutes: 30
+
+    env:
+      GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Checkout
@@ -26,107 +30,147 @@ jobs:
         run: |
           brew install fastlane
 
-      - name: Check required secrets
+      - name: Check Apple Secrets
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
-          FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
         run: |
-          if [ -z "$APPLE_ID" ]; then
+          test -n "$APPLE_ID" || {
             echo "::error::Missing APPLE_ID"
             exit 1
-          fi
-
-          if [ -z "$FASTLANE_SESSION" ]; then
-            echo "::error::Missing FASTLANE_SESSION"
+          }
+          test -n "$APPLE_PASSWORD" || {
+            echo "::error::Missing APPLE_PASSWORD"
             exit 1
-          fi
+          }
+          echo "Apple ID and password are configured."
 
-          echo "Required Apple credentials are present."
-
-      - name: Generate LOK profile
-        id: lok
+      - name: Generate LOK and LOKAdmin Profiles
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
           TEAM_ID: ${{ inputs.team_id }}
+        shell: bash
         run: |
-          set +e
-          mkdir -p profiles/LOK
+          set -euo pipefail
 
-          fastlane sigh \
-            --username "$APPLE_ID" \
-            --team_id "$TEAM_ID" \
-            --app_identifier "app.pig365.LOK" \
-            --development \
-            --force \
-            --skip_install \
-            --output_path profiles/LOK \
-            > /tmp/lok-sigh.log 2>&1
+          mkdir -p profiles
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
 
-          RESULT=$?
-          if [ "$RESULT" -ne 0 ]; then
-            if grep -Eqi "session|authentication|two.factor|unauthorized|login" /tmp/lok-sigh.log; then
-              echo "::error::Apple authentication failed. FASTLANE_SESSION may have expired."
-            elif grep -Eqi "not.*permitted|permission|forbidden|not available" /tmp/lok-sigh.log; then
-              echo "::error::Apple account may not be permitted to create this profile."
-            else
-              echo "::error::LOK profile generation failed. Check the Fastlane error below."
+          run_sigh() {
+            local app_name="$1"
+            local bundle_id="$2"
+            local output_dir="$3"
+            local log_file="$4"
+            local fifo="$TMP_DIR/${app_name}.fifo"
+
+            mkdir -p "$output_dir"
+            mkfifo "$fifo"
+
+            # Keep the FIFO open so Fastlane can wait for 2FA input.
+            exec 3<> "$fifo"
+
+            local since
+            since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+            (
+              set +e
+
+              gh api \
+                "repos/${GITHUB_REPOSITORY}/issues/1/comments" \
+                -f body="🔐 ${app_name} 正在等待 Apple 登入。若 Fastlane 要求 2FA，請在此 Issue 留言：2FA: 123456（將 123456 換成實際六位數驗證碼）。" \
+                >/dev/null
+
+              deadline=$((SECONDS + 900))
+
+              while (( SECONDS < deadline )); do
+                comments="$(gh api \
+                  "repos/${GITHUB_REPOSITORY}/issues/1/comments?per_page=100" \
+                  2>/dev/null || echo '[]')"
+
+                code="$(printf '%s' "$comments" | jq -r \
+                  --arg actor "$GITHUB_ACTOR" \
+                  --arg since "$since" '
+                  [
+                    .[]
+                    | select(.user.login == $actor and .created_at > $since)
+                    | .body
+                    | try capture("(?m)^2FA[: ]+([0-9]{6})$").captures[0].string
+                      catch empty
+                  ]
+                  | map(select(length == 6))
+                  | last // empty
+                ')"
+
+                if [[ -n "$code" ]]; then
+                  printf '%s\n' "$code" > "$fifo"
+                  exit 0
+                fi
+
+                sleep 8
+              done
+
+              echo "::error::Timed out waiting for 2FA code."
+            ) &
+            local poll_pid=$!
+
+            set +e
+            FASTLANE_USER="$APPLE_ID" \
+            FASTLANE_PASSWORD="$APPLE_PASSWORD" \
+            FASTLANE_SESSION="$FASTLANE_SESSION" \
+            FASTLANE_ALLOW_PIPED_INPUT=1 \
+            fastlane sigh \
+              --username "$APPLE_ID" \
+              --team_id "$TEAM_ID" \
+              --app_identifier "$bundle_id" \
+              --development \
+              --force \
+              --skip_install \
+              --output_path "$output_dir" \
+              < "$fifo" 2>&1 | tee "$log_file"
+
+            local result=${PIPESTATUS[0]}
+            set -e
+
+            kill "$poll_pid" 2>/dev/null || true
+            wait "$poll_pid" 2>/dev/null || true
+            exec 3>&-
+            rm -f "$fifo"
+
+            if [[ "$result" -ne 0 ]]; then
+              echo "::error::${app_name} profile generation failed."
+              tail -n 30 "$log_file"
+              return 1
             fi
-            grep -Ei "error|failed|invalid|not permitted|unauthorized" /tmp/lok-sigh.log | tail -n 15
-            exit 1
-          fi
 
-          PROFILE=$(find profiles/LOK -type f -name "*.mobileprovision" | head -n 1)
-          if [ -z "$PROFILE" ]; then
-            echo "::error::LOK profile was not generated."
-            exit 1
-          fi
+            local profile
+            profile="$(find "$output_dir" -type f \
+              -name "*.mobileprovision" | head -n 1)"
 
-          cp "$PROFILE" profiles/LOK.mobileprovision
-          echo "LOK profile generated."
-
-      - name: Generate LOKAdmin profile
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
-          TEAM_ID: ${{ inputs.team_id }}
-        run: |
-          set +e
-          mkdir -p profiles/LOKAdmin
-
-          fastlane sigh \
-            --username "$APPLE_ID" \
-            --team_id "$TEAM_ID" \
-            --app_identifier "app.pig365.LOKadmin" \
-            --development \
-            --force \
-            --skip_install \
-            --output_path profiles/LOKAdmin \
-            > /tmp/lokadmin-sigh.log 2>&1
-
-          RESULT=$?
-          if [ "$RESULT" -ne 0 ]; then
-            if grep -Eqi "session|authentication|two.factor|unauthorized|login" /tmp/lokadmin-sigh.log; then
-              echo "::error::Apple authentication failed. FASTLANE_SESSION may have expired."
-            elif grep -Eqi "not.*permitted|permission|forbidden|not available" /tmp/lokadmin-sigh.log; then
-              echo "::error::Apple account may not be permitted to create this profile."
-            else
-              echo "::error::LOKAdmin profile generation failed. Check the Fastlane error below."
+            if [[ -z "$profile" ]]; then
+              echo "::error::${app_name} profile not found."
+              return 1
             fi
-            grep -Ei "error|failed|invalid|not permitted|unauthorized" /tmp/lokadmin-sigh.log | tail -n 15
-            exit 1
-          fi
 
-          PROFILE=$(find profiles/LOKAdmin -type f -name "*.mobileprovision" | head -n 1)
-          if [ -z "$PROFILE" ]; then
-            echo "::error::LOKAdmin profile was not generated."
-            exit 1
-          fi
+            cp "$profile" "profiles/${app_name}.mobileprovision"
+            echo "${app_name} profile generated."
+          }
 
-          cp "$PROFILE" profiles/LOKAdmin.mobileprovision
-          echo "LOKAdmin profile generated."
+          run_sigh \
+            "LOK" \
+            "app.pig365.LOK" \
+            "profiles/LOK" \
+            "$TMP_DIR/lok.log"
 
-      - name: Verify profiles
+          run_sigh \
+            "LOKAdmin" \
+            "app.pig365.LOKadmin" \
+            "profiles/LOKAdmin" \
+            "$TMP_DIR/lokadmin.log"
+
+      - name: Verify Profiles
         run: |
           set -euo pipefail
 
@@ -139,7 +183,7 @@ jobs:
             echo "Validated: $(basename "$PROFILE")"
           done
 
-      - name: Upload profiles
+      - name: Upload Profiles
         uses: actions/upload-artifact@v4
         with:
           name: LOK-Provisioning-Profiles
