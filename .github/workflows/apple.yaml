@@ -1,5 +1,4 @@
-
-name: Apple 2FA Login and Profile Generation
+name: Apple Cook Profile Generator
 
 on:
   workflow_dispatch:
@@ -9,419 +8,374 @@ permissions:
   issues: read
 
 concurrency:
-  group: apple-2fa-profile
+  group: apple-cook-profile
   cancel-in-progress: false
 
 jobs:
-  apple-session-profile:
-    name: Apple Login and Profile Test
+  generate:
+    name: Generate LOK Development Profiles
     if: github.actor == 'ggghhh-7000'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     env:
-      FASTLANE_USER: ${{ secrets.APPLE_ID }}
-      FASTLANE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      FASTLANE_TEAM_ID: "275KPW2WWB"
-      FASTLANE_SKIP_UPDATE_CHECK: "1"
-      FASTLANE_HIDE_CHANGELOG: "1"
-      FASTLANE_ALLOW_PIPED_INPUT: "1"
-      LANG: en_US.UTF-8
-      LC_ALL: en_US.UTF-8
+      COOK_APPLEID_EMAIL: ${{ secrets.APPLE_ID }}
+      COOK_APPLEID_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       GH_TOKEN: ${{ github.token }}
+      EXPECTED_TEAM: "275KPW2WWB"
 
     steps:
-      - name: Validate Apple credentials
+      - name: Validate credentials
         shell: bash
         run: |
           set -euo pipefail
-
-          if [[ -z "$FASTLANE_USER" || -z "$FASTLANE_PASSWORD" ]]; then
-            echo "::error::Missing APPLE_ID or APPLE_PASSWORD."
-            exit 1
-          fi
-
-          if [[ -z "$FASTLANE_TEAM_ID" ]]; then
-            echo "::error::Missing FASTLANE_TEAM_ID."
-            exit 1
-          fi
-
+          test -n "$COOK_APPLEID_EMAIL"
+          test -n "$COOK_APPLEID_PASSWORD"
           echo "Apple credentials are available."
-          echo "Using Team ID: $FASTLANE_TEAM_ID"
 
-      - name: Install Fastlane
+      - name: Download Cook v1.1
         shell: bash
         run: |
           set -euo pipefail
 
-          gem install fastlane -v 2.243.0 --no-document
-          fastlane --version
+          mkdir -p "$RUNNER_TEMP/cook"
 
-      - name: Start Apple authentication and wait for fresh OTP
+          curl -fL --retry 3 \
+            https://github.com/n3d1117/cook/releases/download/v1.1/cook.zip \
+            -o "$RUNNER_TEMP/cook.zip"
+
+          ditto -x -k "$RUNNER_TEMP/cook.zip" \
+            "$RUNNER_TEMP/cook"
+
+          COOK_BIN="$(find "$RUNNER_TEMP/cook" \
+            -type f -name cook | head -1)"
+
+          PLUGIN="$(find "$RUNNER_TEMP/cook" \
+            -type d -name CookMailPlugin.mailbundle | head -1)"
+
+          test -n "$COOK_BIN"
+          test -n "$PLUGIN"
+          test -x "$COOK_BIN"
+
+          echo "COOK_BIN=$COOK_BIN" >> "$GITHUB_ENV"
+          echo "PLUGIN=$PLUGIN" >> "$GITHUB_ENV"
+
+      - name: Install Cook Mail plugin
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 <<'PY'
-          import os
-          import pty
-          import re
-          import select
-          import subprocess
-          import sys
-          import time
-          import json
-          import urllib.request
+          sudo codesign -f -s - "$PLUGIN"
+
+          sudo mkdir -p /Library/Mail/Bundles
+
+          sudo cp -R "$PLUGIN" \
+            /Library/Mail/Bundles/CookMailPlugin.mailbundle
+
+          sudo defaults write \
+            /Library/Preferences/com.apple.mail \
+            EnableBundles 1
+
+          defaults write com.apple.mail \
+            EnableBundles -bool true || true
+
+          open -a Mail
+          sleep 10
+
+      - name: Prepare output
+        run: mkdir -p profiles
+
+      # -------------------------
+      # LOK
+      # -------------------------
+
+      - name: Record LOK OTP baseline
+        id: lokbase
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: 1
+              }
+            );
+
+            core.setOutput(
+              "id",
+              String(comments.reduce(
+                (max, item) => Math.max(max, item.id), 0
+              ))
+            );
+
+      - name: Request LOK Apple verification
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          set +e
+          "$COOK_BIN" \
+            update_profile \
+            --bundle-id app.pig365.LOK \
+            --output-profile "$RUNNER_TEMP/lok-challenge.mobileprovision" \
+            > "$RUNNER_TEMP/lok-challenge.log" 2>&1
+          result=$?
+          set -e
+
+          if [[ "$result" -eq 0 ]]; then
+            echo "::error::Cook unexpectedly completed without a 2FA code."
+            exit 1
+          fi
+
+          if ! grep -qi "missing2FACode" \
+            "$RUNNER_TEMP/lok-challenge.log"; then
+            echo "::error::Cook did not reach the expected 2FA handler."
+            exit 1
+          fi
+
+          echo "LOK verification challenge requested."
+
+      - name: Wait for LOK OTP
+        id: lokcode
+        uses: actions/github-script@v7
+        env:
+          BASELINE: ${{ steps.lokbase.outputs.id }}
+        with:
+          script: |
+            for (let i = 0; i < 40; i++) {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: 1
+                }
+              );
+
+              const valid = comments
+                .filter(item =>
+                  item.id > Number(process.env.BASELINE) &&
+                  item.user?.login === "ggghhh-7000" &&
+                  /^\d{6}$/.test((item.body || "").trim())
+                )
+                .sort((a, b) =>
+                  b.id - a.id
+                );
+
+              if (valid.length > 0) {
+                const code = valid[0].body.trim();
+
+                core.setSecret(code);
+                core.setOutput("code", code);
+                return;
+              }
+
+              await new Promise(resolve =>
+                setTimeout(resolve, 15000)
+              );
+            }
+
+            core.setFailed("LOK OTP timeout.");
+
+      - name: Generate LOK profile
+        shell: bash
+        env:
+          OTP: ${{ steps.lokcode.outputs.code }}
+        run: |
+          set -euo pipefail
+
+          test -n "$OTP"
+
+          "$COOK_BIN" \
+            --2fa-code "$OTP" \
+            update_profile \
+            --bundle-id app.pig365.LOK \
+            --output-profile profiles/LOK.mobileprovision
+
+      # -------------------------
+      # LOK ADMIN
+      # -------------------------
+
+      - name: Record Admin OTP baseline
+        id: adminbase
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: 1
+              }
+            );
+
+            core.setOutput(
+              "id",
+              String(comments.reduce(
+                (max, item) => Math.max(max, item.id), 0
+              ))
+            );
+
+      - name: Request Admin Apple verification
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          set +e
+          "$COOK_BIN" \
+            update_profile \
+            --bundle-id app.pig365.LOKadmin \
+            --output-profile "$RUNNER_TEMP/admin-challenge.mobileprovision" \
+            > "$RUNNER_TEMP/admin-challenge.log" 2>&1
+          result=$?
+          set -e
+
+          if [[ "$result" -eq 0 ]]; then
+            echo "::error::Cook unexpectedly completed without a 2FA code."
+            exit 1
+          fi
+
+          if ! grep -qi "missing2FACode" \
+            "$RUNNER_TEMP/admin-challenge.log"; then
+            echo "::error::Cook did not reach the expected 2FA handler."
+            exit 1
+          fi
+
+          echo "Admin verification challenge requested."
+
+      - name: Wait for Admin OTP
+        id: admincode
+        uses: actions/github-script@v7
+        env:
+          BASELINE: ${{ steps.adminbase.outputs.id }}
+        with:
+          script: |
+            for (let i = 0; i < 40; i++) {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: 1
+                }
+              );
+
+              const valid = comments
+                .filter(item =>
+                  item.id > Number(process.env.BASELINE) &&
+                  item.user?.login === "ggghhh-7000" &&
+                  /^\d{6}$/.test((item.body || "").trim())
+                )
+                .sort((a, b) =>
+                  b.id - a.id
+                );
+
+              if (valid.length > 0) {
+                const code = valid[0].body.trim();
+
+                core.setSecret(code);
+                core.setOutput("code", code);
+                return;
+              }
+
+              await new Promise(resolve =>
+                setTimeout(resolve, 15000)
+              );
+            }
+
+            core.setFailed("Admin OTP timeout.");
+
+      - name: Generate Admin profile
+        shell: bash
+        env:
+          OTP: ${{ steps.admincode.outputs.code }}
+        run: |
+          set -euo pipefail
+
+          test -n "$OTP"
+
+          "$COOK_BIN" \
+            --2fa-code "$OTP" \
+            update_profile \
+            --bundle-id app.pig365.LOKadmin \
+            --output-profile profiles/LOKadmin.mobileprovision
+
+      # -------------------------
+      # VERIFY
+      # -------------------------
+
+      - name: Verify both profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          verify_profile() {
+            local file="$1"
+            local bundle="$2"
+            local plist="$RUNNER_TEMP/profile.plist"
+
+            test -s "$file"
+
+            security cms -D -i "$file" -o "$plist"
+
+            local team
+            team=$(/usr/libexec/PlistBuddy \
+              -c "Print :TeamIdentifier:0" "$plist")
+
+            if [[ "$team" != "$EXPECTED_TEAM" ]]; then
+              echo "::error::Incorrect Team ID: $team"
+              exit 1
+            fi
+
+            local appid
+            appid=$(/usr/libexec/PlistBuddy \
+              -c "Print :Entitlements:application-identifier" "$plist")
+
+            case "$appid" in
+              *".$bundle") ;;
+              *)
+                echo "::error::Incorrect application identifier: $appid"
+                exit 1
+                ;;
+            esac
+
+            /usr/libexec/PlistBuddy \
+              -c "Print :ProvisionedDevices:0" "$plist" \
+              > /dev/null
+
+            python3 - "$plist" <<'PY'
           import datetime
-          import uuid
+          import plistlib
+          import sys
 
-          repo = os.environ["GITHUB_REPOSITORY"]
-          token = os.environ["GH_TOKEN"]
-          actor = "ggghhh-7000"
+          with open(sys.argv[1], "rb") as f:
+              p = plistlib.load(f)
 
-          api_url = (
-              f"https://api.github.com/repos/{repo}"
-              "/issues/1/comments?per_page=100"
-          )
+          expiry = p["ExpirationDate"]
+          if expiry.tzinfo is None:
+              expiry = expiry.replace(tzinfo=datetime.timezone.utc)
 
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28"
-          }
+          if expiry <= datetime.datetime.now(datetime.timezone.utc):
+              raise SystemExit("Profile has expired.")
 
-          def get_comments():
-              request = urllib.request.Request(
-                  api_url,
-                  headers=headers
-              )
-
-              with urllib.request.urlopen(
-                  request,
-                  timeout=20
-              ) as response:
-                  return json.loads(response.read())
-
-          # Record the latest comment before Apple login starts.
-          baseline = get_comments()
-          baseline_id = max(
-              [item["id"] for item in baseline],
-              default=0
-          )
-
-          auth_started = datetime.datetime.now(
-              datetime.timezone.utc
-          )
-
-          def latest_fresh_code():
-              comments = get_comments()
-
-              for comment in sorted(
-                  comments,
-                  key=lambda item: item.get("created_at", ""),
-                  reverse=True
-              ):
-                  if comment.get("id", 0) <= baseline_id:
-                      continue
-
-                  if comment.get("user", {}).get("login") != actor:
-                      continue
-
-                  created = datetime.datetime.fromisoformat(
-                      comment["created_at"].replace("Z", "+00:00")
-                  )
-
-                  if created < auth_started:
-                      continue
-
-                  codes = re.findall(
-                      r"(?<!\d)\d{6}(?!\d)",
-                      comment.get("body", "")
-                  )
-
-                  if len(codes) == 1:
-                      return codes[0]
-
-              return None
-
-          master, slave = pty.openpty()
-
-          env = os.environ.copy()
-          env["FASTLANE_ALLOW_PIPED_INPUT"] = "1"
-
-          process = subprocess.Popen(
-              [
-                  "fastlane",
-                  "spaceauth",
-                  "-u",
-                  env["FASTLANE_USER"]
-              ],
-              stdin=slave,
-              stdout=slave,
-              stderr=slave,
-              env=env,
-              close_fds=True
-          )
-
-          os.close(slave)
-
-          buffer = ""
-          code_sent = False
-          prompt_seen = False
-          deadline = time.time() + 600
-          last_notice = 0
-
-          print("Apple login started.")
-          print("Waiting for Apple 2FA request.")
-          print("Only newly posted Issue #1 codes are accepted.")
-
-          try:
-              while time.time() < deadline:
-                  ready, _, _ = select.select(
-                      [master], [], [], 1
-                  )
-
-                  if ready:
-                      try:
-                          chunk = os.read(
-                              master,
-                              4096
-                          ).decode(
-                              "utf-8",
-                              errors="ignore"
-                          )
-                      except OSError:
-                          break
-
-                      buffer += chunk
-
-                      # Keep enough output to detect the session export.
-                      if len(buffer) > 200000:
-                          buffer = buffer[-100000:]
-
-                      if (
-                          not prompt_seen
-                          and re.search(
-                              r"6.?digit code|verification code|"
-                              r"two.factor|two-factor|"
-                              r"enter.*code",
-                              buffer,
-                              re.IGNORECASE
-                          )
-                      ):
-                          prompt_seen = True
-                          print(
-                              "Apple requested verification. "
-                              "Check Issue #1."
-                          )
-
-                  if prompt_seen and not code_sent:
-                      try:
-                          code = latest_fresh_code()
-                      except Exception:
-                          code = None
-
-                      if code:
-                          os.write(
-                              master,
-                              (code + "\n").encode()
-                          )
-                          code_sent = True
-                          print("Fresh verification code submitted.")
-
-                      elif time.time() - last_notice > 30:
-                          print("Still waiting for a fresh OTP.")
-                          last_notice = time.time()
-
-                  if process.poll() is not None:
-                      break
-
-              if process.poll() is None:
-                  process.kill()
-                  raise RuntimeError(
-                      "Apple authentication timed out."
-                  )
-
-              if process.returncode != 0:
-                  raise RuntimeError(
-                      "Apple authentication command failed."
-                  )
-
-              if not code_sent:
-                  raise RuntimeError(
-                      "No fresh 2FA code was submitted."
-                  )
-
-              # Extract the FASTLANE_SESSION export from spaceauth output.
-              matches = re.findall(
-                  r"(?:export\s+)?FASTLANE_SESSION\s*=\s*"
-                  r"(['\"])(.*?)\1",
-                  buffer,
-                  re.DOTALL
-              )
-
-              if not matches:
-                  raise RuntimeError(
-                      "spaceauth completed but did not expose "
-                      "a FASTLANE_SESSION value. "
-                      "Refusing to continue with an unverified session."
-                  )
-
-              session = matches[-1][1]
-
-              if not session.strip():
-                  raise RuntimeError(
-                      "FASTLANE_SESSION is empty."
-                  )
-
-              # Store the session as a GitHub Actions environment value.
-              delimiter = "SESSION_" + uuid.uuid4().hex
-
-              with open(
-                  os.environ["GITHUB_ENV"],
-                  "a",
-                  encoding="utf-8"
-              ) as output:
-                  output.write(
-                      f"FASTLANE_SESSION<<{delimiter}\n"
-                  )
-                  output.write(session)
-                  output.write("\n")
-                  output.write(f"{delimiter}\n")
-
-              print("FASTLANE_SESSION captured.")
-              print("Authentication command completed.")
-
-          except Exception as error:
-              if process.poll() is None:
-                  process.kill()
-
-              print(str(error), file=sys.stderr)
-              sys.exit(1)
-
-          finally:
-              os.close(master)
+          print("Expiration:", expiry.isoformat())
           PY
 
-      - name: Verify Fastlane session
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [[ -z "${FASTLANE_SESSION:-}" ]]; then
-            echo "::error::FASTLANE_SESSION is missing."
-            exit 1
-          fi
-
-          SESSION_DIR="$HOME/.fastlane/spaceship"
-
-          if ! find "$SESSION_DIR" -type f \
-            -name cookie -size +0c 2>/dev/null | grep -q .
-          then
-            echo "::error::Fastlane session cookie not found."
-            exit 1
-          fi
-
-          echo "Fastlane session data is present."
-
-      - name: Generate LOK and LOKAdmin profiles
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p profiles
-          mkdir -p "$RUNNER_TEMP/fastlane-logs"
-
-          run_sigh() {
-            local app_id="$1"
-            local filename="$2"
-            local log_file="$RUNNER_TEMP/fastlane-logs/${filename}.log"
-            local attempt=1
-            local max_attempts=3
-
-            while [[ "$attempt" -le "$max_attempts" ]]; do
-              echo "Generating profile: $app_id (attempt $attempt)"
-
-              if fastlane sigh \
-                --development \
-                --force \
-                --skip_install \
-                --app_identifier "$app_id" \
-                --username "$FASTLANE_USER" \
-                --team_id "$FASTLANE_TEAM_ID" \
-                --output_path "profiles" \
-                --filename "$filename" \
-                2>&1 | tee "$log_file"
-              then
-                echo "Profile generation succeeded: $filename"
-                return 0
-              fi
-
-              if [[ "$attempt" -lt "$max_attempts" ]] && \
-                grep -Eqi \
-                '502|503|504|unpack1|Bad Gateway|Service Unavailable|Gateway Timeout' \
-                "$log_file"
-              then
-                echo "::warning::Temporary Apple/Fastlane error. Retrying."
-                sleep $((attempt * 15))
-                attempt=$((attempt + 1))
-                continue
-              fi
-
-              echo "::error::Profile generation failed: $app_id"
-              return 1
-            done
-
-            echo "::error::Retry limit reached for $app_id"
-            return 1
+            echo "Verified: $file"
+            echo "Team ID: $team"
+            echo "Bundle ID: $bundle"
           }
 
-          run_sigh \
-            "app.pig365.LOK" \
-            "app.pig365.LOK.mobileprovision"
+          verify_profile \
+            profiles/LOK.mobileprovision \
+            app.pig365.LOK
 
-          run_sigh \
-            "app.pig365.LOKadmin" \
-            "app.pig365.LOKadmin.mobileprovision"
-
-      - name: Verify generated profiles and Team ID
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          for file in \
-            profiles/app.pig365.LOK.mobileprovision \
-            profiles/app.pig365.LOKadmin.mobileprovision
-          do
-            if [[ ! -s "$file" ]]; then
-              echo "::error::Missing profile: $file"
-              exit 1
-            fi
-
-            plist_file="$RUNNER_TEMP/profile.plist"
-
-            security cms -D -i "$file" > "$plist_file"
-
-            actual_team=$(
-              /usr/libexec/PlistBuddy \
-                -c "Print :TeamIdentifier:0" \
-                "$plist_file"
-            )
-
-            if [[ "$actual_team" != "$FASTLANE_TEAM_ID" ]]; then
-              echo "::error::Wrong Team ID in $file: $actual_team"
-              exit 1
-            fi
-
-            echo "Verified: $(basename "$file")"
-            echo "Team ID: $actual_team"
-
-            /usr/libexec/PlistBuddy \
-              -c "Print :UUID" "$plist_file"
-
-            /usr/libexec/PlistBuddy \
-              -c "Print :ExpirationDate" "$plist_file"
-          done
+          verify_profile \
+            profiles/LOKadmin.mobileprovision \
+            app.pig365.LOKadmin
 
       - name: Upload Development Profiles
         uses: actions/upload-artifact@v4
@@ -431,10 +385,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Cleanup temporary authentication data
+      - name: Cleanup
         if: always()
         shell: bash
         run: |
-          rm -f "$HOME"/.fastlane/spaceship/*/cookie
+          rm -f "$RUNNER_TEMP/lok-challenge.log"
+          rm -f "$RUNNER_TEMP/admin-challenge.log"
           rm -f "$RUNNER_TEMP/profile.plist"
-          rm -rf "$RUNNER_TEMP/fastlane-logs"
+          rm -f "$RUNNER_TEMP/cook.zip"
+          rm -f "$RUNNER_TEMP"/*.mobileprovision
