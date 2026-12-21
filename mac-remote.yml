@@ -1,0 +1,52 @@
+name: LOK macOS Remote Desktop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  remote-mac:
+    # Uses the same Xcode 27 runner family as your current test.
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out remote desktop setup
+        uses: actions/checkout@v4
+
+      - name: Configure macOS VNC and SSH
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          chmod +x ./configure.sh
+          ./configure.sh
+
+      - name: Connect this Mac to your private Tailscale network
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          tags: tag:ci
+          hostname: lok-mac-${{ github.run_id }}
+
+      - name: Show private connection details
+        run: |
+          echo "=== macOS ==="
+          sw_vers
+          echo "=== Xcode ==="
+          xcodebuild -version
+          echo "=== Remote access ==="
+          echo "SSH user: $(whoami)"
+          echo "Tailscale IPv4:"
+          tailscale ip -4
+          echo "SSH port: 22"
+          echo "VNC port: 5900"
+          echo "VNC password is the VNC_PASSWORD GitHub Secret."
+          echo "Connect only from a device logged into your authorized Tailscale network."
+
+      - name: Keep the remote Mac alive
+        run: |
+          echo "Remote Mac is ready. Stop this workflow to end the session."
+          while true; do sleep 60; done
