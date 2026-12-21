@@ -1,0 +1,45 @@
+
+name: macOS 27 Runner Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-test:
+    runs-on: xcode-27
+    timeout-minutes: 10
+
+    steps:
+      - name: Check macOS
+        run: |
+          echo "=== macOS ==="
+          sw_vers
+
+      - name: Check Xcode
+        run: |
+          echo "=== Xcode ==="
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Check iOS SDK
+        run: |
+          echo "=== iOS SDK ==="
+          xcodebuild -showsdks
+
+      - name: Check hardware
+        run: |
+          echo "=== Hardware ==="
+          uname -m
+          sysctl -n hw.ncpu
+          sysctl -n hw.memsize
+
+      - name: Check disk
+        run: |
+          echo "=== Disk ==="
+          df -h /
+
+      - name: Test complete
+        run: echo "MACOS RUNNER READY"
