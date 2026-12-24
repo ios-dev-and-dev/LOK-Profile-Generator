@@ -1,4 +1,5 @@
-name: LOK macOS Remote Desktop
+
+name: LOK macOS Browser Remote Desktop
 
 on:
   workflow_dispatch:
@@ -8,7 +9,6 @@ permissions:
 
 jobs:
   remote-mac:
-    # Uses the same Xcode 27 runner family as your current test.
     runs-on: xcode-27
     timeout-minutes: 360
 
@@ -24,29 +24,87 @@ jobs:
           chmod +x ./configure.sh
           ./configure.sh
 
-      - name: Connect this Mac to your private Tailscale network
+      - name: Connect Mac to Tailscale
         uses: tailscale/github-action@v3
         with:
           authkey: ${{ secrets.TS_AUTHKEY }}
           tags: tag:ci
           hostname: lok-mac-${{ github.run_id }}
 
-      - name: Show private connection details
+      - name: Install noVNC
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NOVNC_DIR="$RUNNER_TEMP/noVNC"
+          VENV_DIR="$RUNNER_TEMP/novnc-venv"
+
+          git clone --depth 1 \
+            https://github.com/novnc/noVNC.git \
+            "$NOVNC_DIR"
+
+          python3 -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/pip" install --upgrade pip websockify
+
+          export PATH="$VENV_DIR/bin:$PATH"
+
+          nohup "$NOVNC_DIR/utils/novnc_proxy" \
+            --vnc localhost:5900 \
+            --listen 127.0.0.1:6080 \
+            > "$RUNNER_TEMP/novnc.log" 2>&1 &
+
+          echo $! > "$RUNNER_TEMP/novnc.pid"
+
+          echo "Waiting for noVNC..."
+
+          for attempt in {1..30}; do
+            if curl -fsS \
+              http://127.0.0.1:6080/vnc.html \
+              >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl -fsS \
+            http://127.0.0.1:6080/vnc.html \
+            >/dev/null
+
+          echo "noVNC started successfully."
+
+      - name: Publish private HTTPS desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tailscale serve --bg 6080
+
+          echo "=== Tailscale Serve ==="
+          tailscale serve status
+
+          echo "=== Tailscale device ==="
+          tailscale status
+
+          echo "=== Private IP ==="
+          tailscale ip -4
+
+      - name: Show macOS information
         run: |
           echo "=== macOS ==="
           sw_vers
+
           echo "=== Xcode ==="
           xcodebuild -version
-          echo "=== Remote access ==="
-          echo "SSH user: $(whoami)"
-          echo "Tailscale IPv4:"
-          tailscale ip -4
-          echo "SSH port: 22"
-          echo "VNC port: 5900"
-          echo "VNC password is the VNC_PASSWORD GitHub Secret."
-          echo "Connect only from a device logged into your authorized Tailscale network."
 
-      - name: Keep the remote Mac alive
+          echo "=== Remote desktop ==="
+          echo "Browser: noVNC"
+          echo "Local VNC: 5900"
+          echo "Local Web: 6080"
+          echo "HTTPS: Tailscale Serve"
+
+      - name: Keep remote Mac alive
         run: |
-          echo "Remote Mac is ready. Stop this workflow to end the session."
-          while true; do sleep 60; done
+          echo "LOK remote Mac is ready."
+          while true; do
+            sleep 60
+          done
