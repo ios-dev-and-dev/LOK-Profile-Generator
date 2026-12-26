@@ -35,6 +35,8 @@ if [[ ! -x "${KICKSTART}" ]]; then
   exit 1
 fi
 
+# kickstart requires the explicit -vncpw option after -setvncpw.
+# Without it, the password is treated as an unexpected extra argument.
 sudo "${KICKSTART}" \
   -activate \
   -configure \
@@ -42,8 +44,25 @@ sudo "${KICKSTART}" \
   -users "${RUNNER_USER}" \
   -privs -all \
   -clientopts -setvnclegacy -vnclegacy yes \
-  -setvncpw "${VNC_PASSWORD}" \
+  -setvncpw -vncpw "${VNC_PASSWORD}" \
   -restart -agent
 
-echo "macOS VNC and SSH services have been configured."
+# Do not report success unless the VNC server is actually listening.
+echo "Waiting for macOS VNC server on TCP 5900..."
+for attempt in {1..30}; do
+  if /usr/bin/nc -z 127.0.0.1 5900 >/dev/null 2>&1; then
+    echo "VNC server is listening on TCP 5900."
+    break
+  fi
+  sleep 2
+done
+
+if ! /usr/bin/nc -z 127.0.0.1 5900 >/dev/null 2>&1; then
+  echo "VNC server did not start listening on TCP 5900." >&2
+  echo "Recent Remote Management service status:" >&2
+  /bin/launchctl list | /usr/bin/grep -i 'screensharing\|ard' || true
+  exit 1
+fi
+
+echo "macOS VNC and SSH services have been configured and VNC is listening."
 echo "No Apple ID login or code-signing credentials are used by this workflow."
