@@ -21,6 +21,12 @@ jobs:
           set -euo pipefail
 
           : "${RUSTDESK_PASSWORD:?Missing RUSTDESK_PASSWORD repository variable}"
+          echo "::add-mask::$RUSTDESK_PASSWORD"
+
+          # RustDesk password changes require root privileges.
+          if [[ "$EUID" -ne 0 ]]; then
+            exec sudo --preserve-env=RUSTDESK_PASSWORD bash "$0"
+          fi
 
           VERSION="1.5.5"
           ARCH="$(uname -m)"
@@ -72,10 +78,15 @@ jobs:
           "$BIN" --server &
           sleep 8
 
-          echo "Applying RustDesk password..."
+          echo "Applying permanent password..."
 
-          "$BIN" --password "$RUSTDESK_PASSWORD"
-          sleep 3
+          PASSWORD_OUTPUT="$("$BIN" --password "$RUSTDESK_PASSWORD" 2>&1)"
+          echo "$PASSWORD_OUTPUT"
+
+          if ! grep -q "Done!" <<< "$PASSWORD_OUTPUT"; then
+            echo "ERROR: RustDesk did not confirm password setup."
+            exit 1
+          fi
 
           echo "Checking RustDesk ID..."
 
@@ -88,8 +99,8 @@ jobs:
 
           echo "================================"
           echo "RustDesk ID: $RUSTDESK_ID"
-          echo "Password variable: loaded"
-          echo "Password command: executed"
+          echo "Password: configured (hidden)"
+          echo "Password verification: successful"
           echo "================================"
 
       - name: Show macOS information
