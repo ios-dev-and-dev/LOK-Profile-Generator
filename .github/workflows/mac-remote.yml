@@ -1,5 +1,5 @@
 
-name: LOK macOS Browser Remote Desktop
+name: LOK macOS RustDesk Remote Desktop
 
 on:
   workflow_dispatch:
@@ -13,98 +13,84 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Check out remote desktop setup
-        uses: actions/checkout@v4
-
-      - name: Configure macOS VNC and SSH
+      - name: Install RustDesk
+        shell: bash
         env:
-          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
-          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
-        run: |
-          chmod +x ./configure.sh
-          ./configure.sh
-
-      - name: Connect Mac to Tailscale
-        uses: tailscale/github-action@v3
-        with:
-          authkey: ${{ secrets.TS_AUTHKEY }}
-          tags: tag:ci
-          hostname: lok-mac-${{ github.run_id }}
-
-      - name: Install noVNC
-        shell: bash
+          RUSTDESK_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
         run: |
           set -euo pipefail
 
-          NOVNC_DIR="$RUNNER_TEMP/noVNC"
-          VENV_DIR="$RUNNER_TEMP/novnc-venv"
+          : "${RUSTDESK_PASSWORD:?Missing RUSTDESK_PASSWORD secret}"
 
-          git clone --depth 1 \
-            https://github.com/novnc/noVNC.git \
-            "$NOVNC_DIR"
+          VERSION="1.5.5"
+          ARCH="$(uname -m)"
 
-          python3 -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/pip" install --upgrade pip websockify
+          case "$ARCH" in
+            arm64)
+              ASSET="rustdesk-${VERSION}-aarch64.dmg"
+              ;;
+            x86_64)
+              ASSET="rustdesk-${VERSION}-x86_64.dmg"
+              ;;
+            *)
+              echo "Unsupported architecture: $ARCH"
+              exit 1
+              ;;
+          esac
 
-          export PATH="$VENV_DIR/bin:$PATH"
+          DMG="$RUNNER_TEMP/$ASSET"
+          MOUNT="$RUNNER_TEMP/rustdesk-mount"
 
-          nohup "$NOVNC_DIR/utils/novnc_proxy" \
-            --vnc localhost:5900 \
-            --listen 127.0.0.1:6080 \
-            > "$RUNNER_TEMP/novnc.log" 2>&1 &
+          curl -fL --retry 3 \
+            "https://github.com/rustdesk/rustdesk/releases/download/${VERSION}/${ASSET}" \
+            -o "$DMG"
 
-          echo $! > "$RUNNER_TEMP/novnc.pid"
+          mkdir -p "$MOUNT"
 
-          echo "Waiting for noVNC..."
+          hdiutil attach "$DMG" \
+            -nobrowse -quiet -mountpoint "$MOUNT"
 
-          for attempt in {1..30}; do
-            if curl -fsS \
-              http://127.0.0.1:6080/vnc.html \
-              >/dev/null; then
-              break
-            fi
-            sleep 2
-          done
+          test -d "$MOUNT/RustDesk.app"
 
-          curl -fsS \
-            http://127.0.0.1:6080/vnc.html \
-            >/dev/null
+          ditto "$MOUNT/RustDesk.app" \
+            /Applications/RustDesk.app
 
-          echo "noVNC started successfully."
+          hdiutil detach "$MOUNT" -quiet
+          rmdir "$MOUNT"
 
-      - name: Publish private HTTPS desktop
-        shell: bash
-        run: |
-          set -euo pipefail
+          APP="/Applications/RustDesk.app"
+          BIN="$APP/Contents/MacOS/RustDesk"
 
-          tailscale serve --bg 6080
+          test -x "$BIN"
 
-          echo "=== Tailscale Serve ==="
-          tailscale serve status
+          open -n "$APP"
+          sleep 10
 
-          echo "=== Tailscale device ==="
-          tailscale status
+          "$BIN" --server &
+          sleep 8
 
-          echo "=== Private IP ==="
-          tailscale ip -4
+          "$BIN" --password "$RUSTDESK_PASSWORD"
+
+          RUSTDESK_ID="$("$BIN" --get-id)"
+
+          if [[ -z "$RUSTDESK_ID" ]]; then
+            echo "Failed to obtain RustDesk ID"
+            exit 1
+          fi
+
+          echo "================================"
+          echo "RustDesk ID: $RUSTDESK_ID"
+          echo "RustDesk password: configured"
+          echo "================================"
 
       - name: Show macOS information
         run: |
-          echo "=== macOS ==="
           sw_vers
-
-          echo "=== Xcode ==="
           xcodebuild -version
-
-          echo "=== Remote desktop ==="
-          echo "Browser: noVNC"
-          echo "Local VNC: 5900"
-          echo "Local Web: 6080"
-          echo "HTTPS: Tailscale Serve"
 
       - name: Keep remote Mac alive
         run: |
-          echo "LOK remote Mac is ready."
+          echo "LOK RustDesk is running."
           while true; do
             sleep 60
           done
