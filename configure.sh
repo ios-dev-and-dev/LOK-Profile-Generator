@@ -1,68 +1,61 @@
+
 #!/bin/bash
 set -euo pipefail
 
-: "${VNC_PASSWORD:?Set the VNC_PASSWORD GitHub Secret}"
-: "${SSH_PUBLIC_KEY:?Set the SSH_PUBLIC_KEY GitHub Secret}"
+: "${VNC_PASSWORD:?Missing VNC_PASSWORD secret}"
 
-# Apple Remote Desktop's legacy VNC password is limited to 8 characters.
-if [[ "${#VNC_PASSWORD}" -ne 8 ]]; then
-  echo "VNC_PASSWORD must be exactly 8 characters for legacy VNC authentication." >&2
+if [[ ${#VNC_PASSWORD} -ne 8 ]]; then
+  echo "VNC_PASSWORD must be exactly 8 characters."
   exit 1
 fi
 
-RUNNER_USER="$(/usr/bin/whoami)"
-RUNNER_HOME="$(/usr/bin/dscl . -read "/Users/${RUNNER_USER}" NFSHomeDirectory | awk '{print $2}')"
-if [[ -z "${RUNNER_HOME}" || ! -d "${RUNNER_HOME}" ]]; then
-  echo "Could not locate the runner user's home directory." >&2
-  exit 1
+USER_NAME="$(/usr/bin/stat -f '%Su' /dev/console)"
+if [[ -z "$USER_NAME" || "$USER_NAME" == "root" ]]; then
+  USER_NAME="$(/usr/bin/id -un)"
 fi
 
-# Install the user's public SSH key. The private key stays on the iPhone.
-SSH_DIR="${RUNNER_HOME}/.ssh"
-mkdir -p "${SSH_DIR}"
-chmod 700 "${SSH_DIR}"
-printf '%s\n' "${SSH_PUBLIC_KEY}" > "${SSH_DIR}/authorized_keys"
-chmod 600 "${SSH_DIR}/authorized_keys"
-chown -R "${RUNNER_USER}:staff" "${SSH_DIR}"
+echo "macOS GUI user: $USER_NAME"
 
-# Enable the built-in macOS SSH server.
-sudo /usr/sbin/systemsetup -setremotelogin on
-
-# Enable Apple Remote Desktop / VNC access for the current runner account.
 KICKSTART="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
-if [[ ! -x "${KICKSTART}" ]]; then
-  echo "Apple Remote Desktop kickstart utility was not found on this runner." >&2
+
+if [[ ! -x "$KICKSTART" ]]; then
+  echo "ERROR: Remote Management utility unavailable."
   exit 1
 fi
 
-# kickstart requires the explicit -vncpw option after -setvncpw.
-# Without it, the password is treated as an unexpected extra argument.
-sudo "${KICKSTART}" \
+echo "Enabling macOS Remote Management..."
+
+sudo "$KICKSTART" \
   -activate \
   -configure \
   -access -on \
-  -users "${RUNNER_USER}" \
+  -users "$USER_NAME" \
   -privs -all \
   -clientopts -setvnclegacy -vnclegacy yes \
-  -setvncpw -vncpw "${VNC_PASSWORD}" \
+  -setvncpw -vncpw "$VNC_PASSWORD" \
   -restart -agent
 
-# Do not report success unless the VNC server is actually listening.
-echo "Waiting for macOS VNC server on TCP 5900..."
+echo "Checking VNC port..."
+
 for attempt in {1..30}; do
-  if /usr/bin/nc -z 127.0.0.1 5900 >/dev/null 2>&1; then
-    echo "VNC server is listening on TCP 5900."
+  if /usr/bin/nc -z 127.0.0.1 5900 2>/dev/null; then
+    echo "VNC_READY=true"
     break
   fi
   sleep 2
 done
 
-if ! /usr/bin/nc -z 127.0.0.1 5900 >/dev/null 2>&1; then
-  echo "VNC server did not start listening on TCP 5900." >&2
-  echo "Recent Remote Management service status:" >&2
-  /bin/launchctl list | /usr/bin/grep -i 'screensharing\|ard' || true
+if ! /usr/bin/nc -z 127.0.0.1 5900 2>/dev/null; then
+  echo "ERROR: VNC port 5900 is not listening."
   exit 1
 fi
 
-echo "macOS VNC and SSH services have been configured and VNC is listening."
-echo "No Apple ID login or code-signing credentials are used by this workflow."
+echo "Checking macOS GUI..."
+
+if /usr/bin/pgrep -x WindowServer >/dev/null; then
+  echo "WINDOWSERVER=true"
+else
+  echo "WINDOWSERVER=false"
+fi
+
+echo "GUI configuration completed."
