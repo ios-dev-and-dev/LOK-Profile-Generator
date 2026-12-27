@@ -1,5 +1,5 @@
 
-name: LOK macOS RustDesk Remote Desktop
+name: LOK macOS GUI Remote Desktop
 
 on:
   workflow_dispatch:
@@ -13,101 +13,44 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Install RustDesk
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Configure macOS VNC
         shell: bash
         env:
-          RUSTDESK_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x configure.sh
+          ./configure.sh
+
+      - name: Verify Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Verify GUI Services
+        shell: bash
         run: |
           set -euo pipefail
 
-          : "${RUSTDESK_PASSWORD:?Missing RUSTDESK_PASSWORD repository secret}"
+          echo "=== WindowServer ==="
+          pgrep -lf WindowServer || true
 
-          VERSION="1.5.5"
-          ARCH="$(uname -m)"
+          echo "=== Remote Management ==="
+          sudo launchctl list | grep -Ei 'screensharing|ard' || true
 
-          case "$ARCH" in
-            arm64)
-              ASSET="rustdesk-${VERSION}-aarch64.dmg"
-              ;;
-            x86_64)
-              ASSET="rustdesk-${VERSION}-x86_64.dmg"
-              ;;
-            *)
-              echo "Unsupported architecture: $ARCH"
-              exit 1
-              ;;
-          esac
+          echo "=== VNC Port ==="
+          nc -vz 127.0.0.1 5900
 
-          DMG="$RUNNER_TEMP/$ASSET"
-          MOUNT="$RUNNER_TEMP/rustdesk-mount"
-
-          echo "Downloading RustDesk ${VERSION}..."
-
-          curl -fL --retry 3 \
-            "https://github.com/rustdesk/rustdesk/releases/download/${VERSION}/${ASSET}" \
-            -o "$DMG"
-
-          mkdir -p "$MOUNT"
-          hdiutil attach "$DMG" \
-            -nobrowse -quiet -mountpoint "$MOUNT"
-
-          if [[ ! -d "$MOUNT/RustDesk.app" ]]; then
-            echo "RustDesk.app not found in DMG"
-            exit 1
-          fi
-
-          ditto "$MOUNT/RustDesk.app" \
-            /Applications/RustDesk.app
-
-          hdiutil detach "$MOUNT" -quiet
-          rmdir "$MOUNT"
-
-          APP="/Applications/RustDesk.app"
-          BIN="$APP/Contents/MacOS/RustDesk"
-
-          test -x "$BIN"
-
-          echo "Starting RustDesk..."
-          open -n "$APP"
-          sleep 10
-
-          "$BIN" --server &
-          sleep 8
-
-          echo "Setting permanent password with administrator privileges..."
-
-          PASSWORD_OUTPUT="$(sudo -n "$BIN" --password "$RUSTDESK_PASSWORD" 2>&1)"
-          echo "$PASSWORD_OUTPUT"
-
-          if ! grep -q "Done!" <<< "$PASSWORD_OUTPUT"; then
-            echo "ERROR: Permanent password setup was not confirmed."
-            exit 1
-          fi
-
-          echo "Getting RustDesk ID..."
-          RUSTDESK_ID="$("$BIN" --get-id)"
-
-          if [[ -z "$RUSTDESK_ID" ]]; then
-            echo "ERROR: RustDesk ID is empty."
-            exit 1
-          fi
-
-          echo "================================"
-          echo "RustDesk ID: $RUSTDESK_ID"
-          echo "Password: configured (hidden)"
-          echo "Password setup: confirmed"
-          echo "================================"
-
-      - name: Show macOS information
+      - name: Keep macOS Runner Alive
         shell: bash
         run: |
-          sw_vers
-          xcodebuild -version
-
-      - name: Keep remote Mac alive
-        shell: bash
-        run: |
-          echo "LOK RustDesk is running."
+          echo "macOS GUI remote session is active."
           while true; do
             sleep 60
           done
