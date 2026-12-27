@@ -16,17 +16,11 @@ jobs:
       - name: Install RustDesk
         shell: bash
         env:
-          RUSTDESK_PASSWORD: ${{ vars.RUSTDESK_PASSWORD }}
+          RUSTDESK_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
         run: |
           set -euo pipefail
 
-          : "${RUSTDESK_PASSWORD:?Missing RUSTDESK_PASSWORD repository variable}"
-          echo "::add-mask::$RUSTDESK_PASSWORD"
-
-          # RustDesk password changes require root privileges.
-          if [[ "$EUID" -ne 0 ]]; then
-            exec sudo --preserve-env=RUSTDESK_PASSWORD bash "$0"
-          fi
+          : "${RUSTDESK_PASSWORD:?Missing RUSTDESK_PASSWORD repository secret}"
 
           VERSION="1.5.5"
           ARCH="$(uname -m)"
@@ -47,18 +41,20 @@ jobs:
           DMG="$RUNNER_TEMP/$ASSET"
           MOUNT="$RUNNER_TEMP/rustdesk-mount"
 
-          echo "Downloading RustDesk ${VERSION} for ${ARCH}..."
+          echo "Downloading RustDesk ${VERSION}..."
 
           curl -fL --retry 3 \
             "https://github.com/rustdesk/rustdesk/releases/download/${VERSION}/${ASSET}" \
             -o "$DMG"
 
           mkdir -p "$MOUNT"
-
           hdiutil attach "$DMG" \
             -nobrowse -quiet -mountpoint "$MOUNT"
 
-          test -d "$MOUNT/RustDesk.app"
+          if [[ ! -d "$MOUNT/RustDesk.app" ]]; then
+            echo "RustDesk.app not found in DMG"
+            exit 1
+          fi
 
           ditto "$MOUNT/RustDesk.app" \
             /Applications/RustDesk.app
@@ -78,29 +74,28 @@ jobs:
           "$BIN" --server &
           sleep 8
 
-          echo "Applying permanent password..."
+          echo "Setting permanent password with administrator privileges..."
 
-          PASSWORD_OUTPUT="$("$BIN" --password "$RUSTDESK_PASSWORD" 2>&1)"
+          PASSWORD_OUTPUT="$(sudo -n "$BIN" --password "$RUSTDESK_PASSWORD" 2>&1)"
           echo "$PASSWORD_OUTPUT"
 
           if ! grep -q "Done!" <<< "$PASSWORD_OUTPUT"; then
-            echo "ERROR: RustDesk did not confirm password setup."
+            echo "ERROR: Permanent password setup was not confirmed."
             exit 1
           fi
 
-          echo "Checking RustDesk ID..."
-
+          echo "Getting RustDesk ID..."
           RUSTDESK_ID="$("$BIN" --get-id)"
 
           if [[ -z "$RUSTDESK_ID" ]]; then
-            echo "ERROR: Failed to obtain RustDesk ID"
+            echo "ERROR: RustDesk ID is empty."
             exit 1
           fi
 
           echo "================================"
           echo "RustDesk ID: $RUSTDESK_ID"
           echo "Password: configured (hidden)"
-          echo "Password verification: successful"
+          echo "Password setup: confirmed"
           echo "================================"
 
       - name: Show macOS information
