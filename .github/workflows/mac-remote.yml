@@ -16,11 +16,11 @@ jobs:
       - name: Install RustDesk
         shell: bash
         env:
-          RUSTDESK_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
+          RUSTDESK_PASSWORD: ${{ vars.RUSTDESK_PASSWORD }}
         run: |
           set -euo pipefail
 
-          : "${RUSTDESK_PASSWORD:?Missing RUSTDESK_PASSWORD secret}"
+          : "${RUSTDESK_PASSWORD:?Missing RUSTDESK_PASSWORD repository variable}"
 
           VERSION="1.5.5"
           ARCH="$(uname -m)"
@@ -40,6 +40,8 @@ jobs:
 
           DMG="$RUNNER_TEMP/$ASSET"
           MOUNT="$RUNNER_TEMP/rustdesk-mount"
+
+          echo "Downloading RustDesk ${VERSION} for ${ARCH}..."
 
           curl -fL --retry 3 \
             "https://github.com/rustdesk/rustdesk/releases/download/${VERSION}/${ASSET}" \
@@ -63,32 +65,41 @@ jobs:
 
           test -x "$BIN"
 
+          echo "Starting RustDesk..."
           open -n "$APP"
           sleep 10
 
           "$BIN" --server &
           sleep 8
 
+          echo "Applying RustDesk password..."
+
           "$BIN" --password "$RUSTDESK_PASSWORD"
+          sleep 3
+
+          echo "Checking RustDesk ID..."
 
           RUSTDESK_ID="$("$BIN" --get-id)"
 
           if [[ -z "$RUSTDESK_ID" ]]; then
-            echo "Failed to obtain RustDesk ID"
+            echo "ERROR: Failed to obtain RustDesk ID"
             exit 1
           fi
 
           echo "================================"
           echo "RustDesk ID: $RUSTDESK_ID"
-          echo "RustDesk password: configured"
+          echo "Password variable: loaded"
+          echo "Password command: executed"
           echo "================================"
 
       - name: Show macOS information
+        shell: bash
         run: |
           sw_vers
           xcodebuild -version
 
       - name: Keep remote Mac alive
+        shell: bash
         run: |
           echo "LOK RustDesk is running."
           while true; do
