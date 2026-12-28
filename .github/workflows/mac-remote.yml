@@ -1,5 +1,5 @@
 
-name: LOK macOS GUI Remote Desktop
+name: LOK macOS RustDesk GUI Remote Desktop
 
 on:
   workflow_dispatch:
@@ -16,41 +16,94 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Configure macOS VNC
+      - name: Install RustDesk
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          brew install --cask rustdesk
+
+          APP="/Applications/RustDesk.app"
+          BIN="$APP/Contents/MacOS/RustDesk"
+
+          if [ ! -x "$BIN" ]; then
+            echo "::error::RustDesk executable not found."
+            exit 1
+          fi
+
+          echo "RustDesk installed."
+
+      - name: Start RustDesk GUI
         shell: bash
         env:
-          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          RUSTDESK_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
         run: |
           set -euo pipefail
-          chmod +x configure.sh
-          ./configure.sh
 
-      - name: Verify Xcode
+          APP="/Applications/RustDesk.app"
+          BIN="$APP/Contents/MacOS/RustDesk"
+
+          if [ -z "${RUSTDESK_PASSWORD:-}" ]; then
+            echo "::error::Missing RUSTDESK_PASSWORD secret."
+            exit 1
+          fi
+
+          echo "Starting RustDesk GUI..."
+          open -a "$APP"
+
+          sleep 15
+
+          echo "Configuring permanent password..."
+          sudo -n "$BIN" --password "$RUSTDESK_PASSWORD"
+
+          echo "Password configuration command completed."
+
+      - name: Verify RustDesk Connection
         shell: bash
         run: |
           set -euo pipefail
+
+          BIN="/Applications/RustDesk.app/Contents/MacOS/RustDesk"
+
+          echo "=== macOS ==="
           sw_vers
+          echo "=== Xcode ==="
           xcodebuild -version
-          xcode-select -p
-
-      - name: Verify GUI Services
-        shell: bash
-        run: |
-          set -euo pipefail
 
           echo "=== WindowServer ==="
           pgrep -lf WindowServer || true
 
-          echo "=== Remote Management ==="
-          sudo launchctl list | grep -Ei 'screensharing|ard' || true
+          echo "=== RustDesk Process ==="
+          pgrep -ifl RustDesk || true
 
-          echo "=== VNC Port ==="
-          nc -vz 127.0.0.1 5900
+          echo "=== RustDesk ID ==="
+          ID=""
+
+          for i in $(seq 1 30); do
+            ID=$("$BIN" --get-id 2>/dev/null | tr -d '\r\n' || true)
+
+            if [ -n "$ID" ]; then
+              break
+            fi
+
+            sleep 5
+          done
+
+          if [ -z "$ID" ]; then
+            echo "::error::RustDesk ID unavailable."
+            exit 1
+          fi
+
+          echo "================================"
+          echo "RUSTDESK ID: $ID"
+          echo "================================"
+
+          echo "GUI and RustDesk startup checks completed."
 
       - name: Keep macOS Runner Alive
         shell: bash
         run: |
-          echo "macOS GUI remote session is active."
+          echo "RustDesk macOS GUI session is running."
           while true; do
             sleep 60
           done
