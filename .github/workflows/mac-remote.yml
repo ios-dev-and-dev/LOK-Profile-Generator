@@ -1,4 +1,3 @@
-
 name: LOK macOS RustDesk GUI Remote Desktop
 
 on:
@@ -31,32 +30,72 @@ jobs:
             exit 1
           fi
 
-          echo "RustDesk installed."
+          echo "RustDesk installation verified."
 
       - name: Start RustDesk GUI
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP="/Applications/RustDesk.app"
+
+          echo "Launching RustDesk GUI in background..."
+
+          nohup open -a "$APP" \
+            >/tmp/rustdesk-open.log 2>&1 \
+            </dev/null &
+
+          echo "Launch request submitted."
+          sleep 5
+
+          echo "RustDesk process check:"
+          pgrep -ifl RustDesk || true
+
+          echo "GUI launch step completed."
+
+      - name: Configure RustDesk Password
         shell: bash
         env:
           RUSTDESK_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
         run: |
           set -euo pipefail
 
-          APP="/Applications/RustDesk.app"
-          BIN="$APP/Contents/MacOS/RustDesk"
+          BIN="/Applications/RustDesk.app/Contents/MacOS/RustDesk"
 
           if [ -z "${RUSTDESK_PASSWORD:-}" ]; then
             echo "::error::Missing RUSTDESK_PASSWORD secret."
             exit 1
           fi
 
-          echo "Starting RustDesk GUI..."
-          open -a "$APP"
+          echo "Configuring RustDesk password with 30-second timeout..."
 
-          sleep 15
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
 
-          echo "Configuring permanent password..."
-          sudo -n "$BIN" --password "$RUSTDESK_PASSWORD"
+          binary = "/Applications/RustDesk.app/Contents/MacOS/RustDesk"
+          password = os.environ["RUSTDESK_PASSWORD"]
 
-          echo "Password configuration command completed."
+          try:
+              result = subprocess.run(
+                  ["sudo", "-n", binary, "--password", password],
+                  capture_output=True,
+                  text=True,
+                  timeout=30
+              )
+          except subprocess.TimeoutExpired:
+              print("::error::RustDesk password command timed out.")
+              sys.exit(1)
+
+          if result.returncode != 0:
+              print("::error::RustDesk password configuration failed.")
+              if result.stderr:
+                  print(result.stderr[-2000:])
+              sys.exit(result.returncode)
+
+          print("RustDesk password command completed.")
+          PY
 
       - name: Verify RustDesk Connection
         shell: bash
@@ -67,6 +106,7 @@ jobs:
 
           echo "=== macOS ==="
           sw_vers
+
           echo "=== Xcode ==="
           xcodebuild -version
 
@@ -76,7 +116,8 @@ jobs:
           echo "=== RustDesk Process ==="
           pgrep -ifl RustDesk || true
 
-          echo "=== RustDesk ID ==="
+          echo "=== Waiting for RustDesk ID ==="
+
           ID=""
 
           for i in $(seq 1 30); do
@@ -98,12 +139,15 @@ jobs:
           echo "RUSTDESK ID: $ID"
           echo "================================"
 
-          echo "GUI and RustDesk startup checks completed."
+          echo "RustDesk ID verification completed."
 
       - name: Keep macOS Runner Alive
         shell: bash
         run: |
-          echo "RustDesk macOS GUI session is running."
+          set -euo pipefail
+
+          echo "RustDesk macOS session is running."
+
           while true; do
             sleep 60
           done
