@@ -10,24 +10,6 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-      - name: Check macOS GUI Session
-        shell: bash
-        run: |
-          set -uo pipefail
-          echo "=== macOS ==="
-          sw_vers
-          echo "=== Current Runner User ==="
-          whoami
-          id
-          echo "=== Console User ==="
-          CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
-          echo "Console user: ${CONSOLE_USER:-unknown}"
-          echo "=== WindowServer ==="
-          pgrep -lf WindowServer || true
-          echo "=== GUI Launch Domain ==="
-          UID_NUMBER="$(id -u)"
-          launchctl print "gui/${UID_NUMBER}" 2>&1 | head -n 60 || true
-          echo "GUI session diagnostics completed."
       - name: Install RustDesk
         shell: bash
         run: |
@@ -35,29 +17,59 @@ jobs:
           brew install --cask rustdesk
           APP="/Applications/RustDesk.app"
           BIN="$APP/Contents/MacOS/RustDesk"
-          if [ ! -x "$BIN" ]; then
-            echo "::error::RustDesk executable not found."
+          test -x "$BIN"
+          echo "RustDesk installed."
+          "$BIN" --version || true
+      - name: Install Official RustDesk Service
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="/Applications/RustDesk.app"
+          SCRIPT="$APP/Contents/MacOS/RustDesk_service"
+          echo "=== RustDesk service files ==="
+          find "$APP/Contents" -maxdepth 5 \
+            \( -iname '*service*' -o -iname '*server*' -o -iname '*install*' \) \
+            -print || true
+          echo "=== Official installer lookup ==="
+          INSTALLER=""
+          for FILE in \
+            "$APP/Contents/MacOS/install_service.sh" \
+            "$APP/Contents/Resources/install_service.sh" \
+            "$APP/Contents/Resources/macos/install_service.sh"
+          do
+            if [ -f "$FILE" ]; then
+              INSTALLER="$FILE"
+              break
+            fi
+          done
+          if [ -z "$INSTALLER" ]; then
+            echo "::error::Official install_service.sh was not found in the installed app."
+            echo "Cannot safely guess the installer path."
             exit 1
           fi
-          echo "RustDesk installation verified."
+          echo "Using installer: $INSTALLER"
+          chmod +x "$INSTALLER"
+          sudo -n "$INSTALLER"
+          echo "=== Installed RustDesk launch services ==="
+          sudo launchctl list | grep -i rustdesk || true
+          echo "Service installer completed."
       - name: Start RustDesk GUI
         shell: bash
         run: |
           set -euo pipefail
           APP="/Applications/RustDesk.app"
-          echo "Launching RustDesk GUI..."
-          nohup open -na "$APP" \
-            >/tmp/rustdesk-open.log 2>&1 \
-            </dev/null &
+          echo "=== GUI session ==="
+          stat -f%Su /dev/console || true
+          pgrep -lf WindowServer || true
+          echo "=== Launch RustDesk ==="
+          open -na "$APP"
           sleep 10
-          echo "=== RustDesk Processes ==="
+          echo "=== RustDesk processes ==="
           pgrep -ifl RustDesk || true
-          if ! pgrep -ifl "RustDesk.app/Contents/MacOS/RustDesk" >/dev/null; then
-            echo "::error::RustDesk GUI process was not detected."
-            cat /tmp/rustdesk-open.log || true
+          if ! pgrep -ifl RustDesk >/dev/null; then
+            echo "::error::RustDesk process not detected."
             exit 1
           fi
-          echo "RustDesk launch process detected."
       - name: Configure RustDesk Password
         shell: bash
         env:
@@ -66,10 +78,9 @@ jobs:
           set -euo pipefail
           BIN="/Applications/RustDesk.app/Contents/MacOS/RustDesk"
           if [ -z "${RUSTDESK_PASSWORD:-}" ]; then
-            echo "::error::Missing RUSTDESK_PASSWORD repository secret."
+            echo "::error::Missing RUSTDESK_PASSWORD secret."
             exit 1
           fi
-          echo "Configuring RustDesk password..."
           python3 - <<'PY'
           import os
           import subprocess
@@ -84,27 +95,38 @@ jobs:
                   timeout=30
               )
           except subprocess.TimeoutExpired:
-              print("::error::RustDesk password command timed out.")
+              print("::error::Password configuration timed out.")
               sys.exit(1)
           if result.returncode != 0:
-              print("::error::RustDesk password configuration failed.")
+              print("::error::Password configuration failed.")
               if result.stderr:
                   print(result.stderr[-2000:])
               sys.exit(result.returncode)
           print("RustDesk password command completed.")
           PY
-      - name: Verify RustDesk ID
+      - name: Verify RustDesk Service and ID
         shell: bash
         run: |
           set -euo pipefail
           BIN="/Applications/RustDesk.app/Contents/MacOS/RustDesk"
-          echo "=== Xcode ==="
-          xcodebuild -version
+          echo "=== macOS ==="
+          sw_vers
+          echo "=== GUI session ==="
+          stat -f%Su /dev/console || true
+          launchctl print "gui/$(id -u)" 2>&1 | head -n 80 || true
           echo "=== WindowServer ==="
           pgrep -lf WindowServer || true
-          echo "=== RustDesk Process ==="
+          echo "=== RustDesk launch services ==="
+          sudo launchctl list | grep -i rustdesk || true
+          echo "=== System LaunchDaemons ==="
+          find /Library/LaunchDaemons -maxdepth 1 \
+            -iname '*rustdesk*' -print 2>/dev/null || true
+          echo "=== User LaunchAgents ==="
+          find "$HOME/Library/LaunchAgents" -maxdepth 1 \
+            -iname '*rustdesk*' -print 2>/dev/null || true
+          echo "=== RustDesk processes ==="
           pgrep -ifl RustDesk || true
-          echo "=== Waiting for RustDesk ID ==="
+          echo "=== RustDesk ID ==="
           ID=""
           for i in $(seq 1 30); do
             ID="$("$BIN" --get-id 2>/dev/null | tr -d '\r\n' || true)"
@@ -118,82 +140,49 @@ jobs:
             exit 1
           fi
           echo "RUSTDESK_ID=$ID" >> "$GITHUB_ENV"
-          echo "================================"
           echo "RUSTDESK ID: $ID"
-          echo "================================"
-          echo "RustDesk ID obtained. Online status is not yet confirmed."
-      - name: Check RustDesk Network and Process
+      - name: Verify Network and RustDesk Logs
         shell: bash
         run: |
           set -uo pipefail
-          BIN="/Applications/RustDesk.app/Contents/MacOS/RustDesk"
-          echo "=== General HTTPS Connectivity ==="
+          echo "=== General HTTPS ==="
           curl -IL --max-time 15 https://www.rustdesk.com 2>&1 | tail -n 20 || true
-          echo "=== DNS Configuration ==="
-          scutil --dns 2>&1 | head -n 80 || true
-          echo "=== RustDesk Process Details ==="
-          pgrep -ifl RustDesk || true
-          echo "=== RustDesk Listening Sockets ==="
-          lsof -nP -i 2>/dev/null | grep -i RustDesk | head -n 80 || true
-          echo "=== RustDesk ID Recheck ==="
-          CURRENT_ID="$("$BIN" --get-id 2>/dev/null | tr -d '\r\n' || true)"
-          echo "Initial ID: ${RUSTDESK_ID:-unknown}"
-          echo "Current ID: ${CURRENT_ID:-unavailable}"
-          if [ -z "$CURRENT_ID" ]; then
-            echo "::warning::RustDesk ID is currently unavailable."
-          elif [ "$CURRENT_ID" != "${RUSTDESK_ID:-}" ]; then
-            echo "::warning::RustDesk ID changed during the run."
-          else
-            echo "RustDesk ID remains stable."
-          fi
-          echo "Network and process checks completed."
-          echo "These checks do not prove that the RustDesk ID server sees this device as online."
-      - name: Collect RustDesk Diagnostics
-        shell: bash
-        run: |
-          set -uo pipefail
-          echo "=== RustDesk Related Files ==="
+          echo "=== RustDesk sockets ==="
+          sudo lsof -nP -i 2>/dev/null | grep -i RustDesk | head -n 100 || true
+          echo "=== RustDesk service processes ==="
+          pgrep -ifl 'RustDesk|rustdesk' || true
+          echo "=== RustDesk logs ==="
           for DIR in \
-            "$HOME/Library/Logs" \
-            "$HOME/Library/Application Support" \
-            "$HOME/.config"
+            "$HOME/Library/Logs/RustDesk" \
+            "$HOME/Library/Application Support/RustDesk" \
+            "$HOME/.config/rustdesk"
           do
             if [ -d "$DIR" ]; then
-              find "$DIR" -maxdepth 5 -iname '*rustdesk*' -print 2>/dev/null | head -n 100
-            fi
-          done
-          echo "=== RustDesk Log Files ==="
-          for DIR in \
-            "$HOME/Library/Logs" \
-            "$HOME/Library/Application Support" \
-            "$HOME/.config"
-          do
-            if [ -d "$DIR" ]; then
+              find "$DIR" -maxdepth 5 -type f -print
               find "$DIR" -maxdepth 5 -type f \
-                \( -iname '*rustdesk*.log' -o -iname 'RustDesk*.log' \) \
-                -print 2>/dev/null
+                \( -iname '*.log' -o -iname '*.txt' \) \
+                -exec tail -n 100 {} \; 2>/dev/null || true
             fi
           done
-          echo "=== Recent RustDesk System Logs ==="
+          echo "=== System RustDesk logs ==="
           log show --last 10m --style compact \
             --predicate 'process CONTAINS[c] "RustDesk"' \
             2>/dev/null | tail -n 150 || true
-          echo "=== RustDesk Error Summary ==="
-          log show --last 10m --style compact \
-            --predicate 'process CONTAINS[c] "RustDesk"' \
-            2>/dev/null \
-            | grep -Ei 'error|fail|offline|relay|rendezvous|server|connect|permission' \
-            | tail -n 100 || true
-          echo "Diagnostics completed."
+          echo "=== Service status ==="
+          sudo launchctl list | grep -i rustdesk || true
+          echo "=== Current ID ==="
+          /Applications/RustDesk.app/Contents/MacOS/RustDesk \
+            --get-id 2>/dev/null || true
+          echo "Network diagnostics completed."
       - name: Keep macOS Runner Alive
         shell: bash
         run: |
           set -euo pipefail
-          echo "RustDesk macOS session is running."
-          echo "Run remains active for remote connection testing."
+          echo "RustDesk remote session is running."
           while true; do
             echo "=== Heartbeat ==="
             date
             pgrep -ifl RustDesk || true
+            sudo launchctl list | grep -i rustdesk || true
             sleep 60
           done
