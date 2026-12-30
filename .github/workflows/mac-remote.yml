@@ -18,41 +18,65 @@ jobs:
           APP="/Applications/RustDesk.app"
           BIN="$APP/Contents/MacOS/RustDesk"
           test -x "$BIN"
+          echo "=== RustDesk Version ==="
+          "$BIN" --version
           echo "RustDesk installed."
-          "$BIN" --version || true
       - name: Install Official RustDesk Service
         shell: bash
         run: |
           set -euo pipefail
           APP="/Applications/RustDesk.app"
-          SCRIPT="$APP/Contents/MacOS/RustDesk_service"
-          echo "=== RustDesk service files ==="
-          find "$APP/Contents" -maxdepth 5 \
-            \( -iname '*service*' -o -iname '*server*' -o -iname '*install*' \) \
-            -print || true
-          echo "=== Official installer lookup ==="
-          INSTALLER=""
-          for FILE in \
-            "$APP/Contents/MacOS/install_service.sh" \
-            "$APP/Contents/Resources/install_service.sh" \
-            "$APP/Contents/Resources/macos/install_service.sh"
-          do
-            if [ -f "$FILE" ]; then
-              INSTALLER="$FILE"
-              break
-            fi
-          done
-          if [ -z "$INSTALLER" ]; then
-            echo "::error::Official install_service.sh was not found in the installed app."
-            echo "Cannot safely guess the installer path."
+          BIN="$APP/Contents/MacOS/RustDesk"
+          test -d "$APP"
+          test -x "$BIN"
+          echo "=== Download official RustDesk macOS service installer ==="
+          WIKI_DIR="/tmp/rustdesk-wiki"
+          git clone --depth 1 \
+            https://github.com/rustdesk/rustdesk.wiki.git \
+            "$WIKI_DIR"
+          WIKI_FILE=""
+          while IFS= read -r FILE; do
+            WIKI_FILE="$FILE"
+            break
+          done < <(
+            find "$WIKI_DIR" -maxdepth 1 -type f \
+              -iname '*Auto*Start*Service*'
+          )
+          if [ -z "$WIKI_FILE" ]; then
+            echo "::error::Official RustDesk macOS service guide was not found."
             exit 1
           fi
-          echo "Using installer: $INSTALLER"
-          chmod +x "$INSTALLER"
-          sudo -n "$INSTALLER"
-          echo "=== Installed RustDesk launch services ==="
+          echo "Wiki source: $WIKI_FILE"
+          INSTALLER="/tmp/install_service.sh"
+          python3 - "$WIKI_FILE" "$INSTALLER" <<'PY'
+          import pathlib
+          import re
+          import sys
+          source = pathlib.Path(sys.argv[1]).read_text()
+          output = pathlib.Path(sys.argv[2])
+          match = re.search(
+              r"install_service\.sh.*?```(?:bash|sh)?[ \t]*\r?\n(.*?)```",
+              source,
+              re.S
+          )
+          if not match:
+              raise SystemExit(
+                  "Could not extract install_service.sh from official Wiki."
+              )
+          script = match.group(1)
+          if "#!/bin/bash" not in script[:100]:
+              raise SystemExit(
+                  "Extracted content does not look like the expected installer."
+              )
+          output.write_text(script)
+          output.chmod(0o755)
+          print("Official installer extracted successfully.")
+          PY
+          echo "=== Install RustDesk LaunchDaemon and LaunchAgent ==="
+          sudo -n bash "$INSTALLER"
+          echo "=== Installed RustDesk services ==="
           sudo launchctl list | grep -i rustdesk || true
-          echo "Service installer completed."
+          echo "Service installation step completed."
       - name: Start RustDesk GUI
         shell: bash
         run: |
@@ -61,13 +85,13 @@ jobs:
           echo "=== GUI session ==="
           stat -f%Su /dev/console || true
           pgrep -lf WindowServer || true
-          echo "=== Launch RustDesk ==="
+          echo "=== Launch RustDesk GUI ==="
           open -na "$APP"
-          sleep 10
+          sleep 15
           echo "=== RustDesk processes ==="
           pgrep -ifl RustDesk || true
           if ! pgrep -ifl RustDesk >/dev/null; then
-            echo "::error::RustDesk process not detected."
+            echo "::error::RustDesk GUI process not detected."
             exit 1
           fi
       - name: Configure RustDesk Password
@@ -116,14 +140,12 @@ jobs:
           launchctl print "gui/$(id -u)" 2>&1 | head -n 80 || true
           echo "=== WindowServer ==="
           pgrep -lf WindowServer || true
-          echo "=== RustDesk launch services ==="
-          sudo launchctl list | grep -i rustdesk || true
-          echo "=== System LaunchDaemons ==="
-          find /Library/LaunchDaemons -maxdepth 1 \
-            -iname '*rustdesk*' -print 2>/dev/null || true
-          echo "=== User LaunchAgents ==="
-          find "$HOME/Library/LaunchAgents" -maxdepth 1 \
-            -iname '*rustdesk*' -print 2>/dev/null || true
+          echo "=== RustDesk LaunchDaemon ==="
+          sudo launchctl print system/com.carriez.RustDesk_service \
+            2>&1 | head -n 100 || true
+          echo "=== RustDesk LaunchAgent ==="
+          launchctl print "gui/$(id -u)/com.carriez.RustDesk_server" \
+            2>&1 | head -n 100 || true
           echo "=== RustDesk processes ==="
           pgrep -ifl RustDesk || true
           echo "=== RustDesk ID ==="
@@ -146,10 +168,12 @@ jobs:
         run: |
           set -uo pipefail
           echo "=== General HTTPS ==="
-          curl -IL --max-time 15 https://www.rustdesk.com 2>&1 | tail -n 20 || true
+          curl -IL --max-time 15 https://www.rustdesk.com \
+            2>&1 | tail -n 20 || true
           echo "=== RustDesk sockets ==="
-          sudo lsof -nP -i 2>/dev/null | grep -i RustDesk | head -n 100 || true
-          echo "=== RustDesk service processes ==="
+          sudo lsof -nP -i 2>/dev/null \
+            | grep -i RustDesk | head -n 100 || true
+          echo "=== RustDesk processes ==="
           pgrep -ifl 'RustDesk|rustdesk' || true
           echo "=== RustDesk logs ==="
           for DIR in \
@@ -170,7 +194,7 @@ jobs:
             2>/dev/null | tail -n 150 || true
           echo "=== Service status ==="
           sudo launchctl list | grep -i rustdesk || true
-          echo "=== Current ID ==="
+          echo "=== Current RustDesk ID ==="
           /Applications/RustDesk.app/Contents/MacOS/RustDesk \
             --get-id 2>/dev/null || true
           echo "Network diagnostics completed."
